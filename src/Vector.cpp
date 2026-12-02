@@ -1653,7 +1653,7 @@ void VectorVgaDbuf::setupBlit()
     };
     if (const char* e = getenv("EMU80_BLIT")) m_blitter = *e != '0';
     if (const char* e = getenv("EMU80_BLIT_WAIT")) h->wait_esp = *e != '0';
-    if (const char* e = getenv("EMU80_BLIT_MBOX_US")) h->mbox_us = atoi(e);
+    if (const char* e = getenv("EMU80_BLIT_TAKE_US")) h->take_us = atoi(e);
     h->esp_alive = m_blitter;
     h->init();
 #else
@@ -1685,7 +1685,7 @@ void VectorVgaDbuf::resched()
         BlitHost* h = BH;
         uint64_t now = g_emulation->getCurClock();
         uint64_t b = (uint64_t)-1;
-        if (h->mbox_full) b = h->mbox_at;
+        if (h->mb_n) b = h->mbox_at;
         if (h->ctx.active) { uint64_t t = h->esp_t > h->next_poll ? h->esp_t : h->next_poll; if (t < b) b = t; }
         if (b != (uint64_t)-1 && b <= now) b = now + 1;
         if (b < next) next = b;
