@@ -789,15 +789,17 @@ namespace
     // ================================================================
     // Tool: vga_screen -- картинка VGA платы ComboLite rev5 (двойной буфер, порт 3Fh): 256x256 PNG
     // ================================================================
-    json Tool_VgaScreen(const json& /*args*/)
+    json Tool_VgaScreen(const json& args)
     {
-        std::string b64, err, st;
+        std::string b64, err, st, raw;
+        const bool wantRaw = args.value("raw", false);   // raw: индексы цветов 256x256 (base64) отдельным текстом
         const bool ok = mcp::Run([&]
         {
             VectorVgaDbuf* v = VectorVgaDbuf::instance();
             if (!v) { err = "this platform has no ComboLite VGA (VectorVgaDbuf)"; return; }
             static uint8_t idx[256 * 256];
             v->render(idx);
+            if (wantRaw) raw = Base64(idx, sizeof idx);
             const uint8_t* pal = v->renderer() ? v->renderer()->rawPalette() : nullptr;
             std::vector<uint32_t> rgba(256 * 256);
             for (int i = 0; i < 256 * 256; ++i) {
@@ -816,10 +818,12 @@ namespace
         });
         if (!ok) throw std::runtime_error("emulator main thread is not ready");
         if (!err.empty()) throw std::runtime_error(err);
-        return json{ { "_content", json::array({
+        json content = json::array({
             json{ { "type", "image" }, { "data", b64 }, { "mimeType", "image/png" } },
             json{ { "type", "text" }, { "text", st } },
-        })} };
+        });
+        if (wantRaw) content.push_back(json{ { "type", "text" }, { "text", "idx:" + raw } });
+        return json{ { "_content", content } };
     }
 
     // ================================================================
@@ -2085,8 +2089,9 @@ namespace
             "vga_screen",
             "ComboLite rev5 VGA output (double buffer, port 3Fh) as a 256x256 PNG: in double-buffer mode the shown "
             "snapshot, otherwise the video memory now. The text block has counters (mode, busy, ready, shown, "
-            "readyBusy, violBytes: video writes while busy).",
-            json{ { "type", "object" }, { "properties", json::object() } },
+            "readyBusy, violBytes: video writes while busy) and the blitter counters. raw = true adds the 256x256 "
+            "colour indices (base64, text starting with 'idx:').",
+            json{ { "type", "object" }, { "properties", { { "raw", { { "type", "boolean" } } } } } },
             &Tool_VgaScreen
         });
 

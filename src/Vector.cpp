@@ -85,18 +85,24 @@ void VectorAddrSpace::writeByte(int addr, uint8_t value)
     }
 
     // Barkar
+    // блиттер ComboLite: записи процессора в квазидиск сбрасывают кэш картинок ESP по блокам 32 КБ
+    VectorVgaDbuf* vga = VectorVgaDbuf::instance();
     if (m_stackDiskEnabled && m_cpu->checkForStackOperation()) {
         autoWrite2(addr & 0xFFFF, value, 3);
         m_ramDisk->writeByte(m_stackDiskPage * 0x10000 + addr, value);
+        if (vga) vga->kdWrite(m_stackDiskPage, addr);
     } else if (m_stackDiskEnabled2 && m_cpu->checkForStackOperation()) {
         autoWrite2(addr & 0xFFFF, value, 4);
         m_ramDisk2->writeByte(m_stackDiskPage2 * 0x10000 + addr, value);
+        if (vga) vga->kdWrite(4 + m_stackDiskPage2, addr);
     } else if (m_inRamPagesMask && (addr >= 0x8000) && m_inRamPagesMask & (1 << ((addr & 0x6000) >> 13))) {
         autoWrite2(addr & 0xFFFF, value, 1);
         m_ramDisk->writeByte(m_inRamDiskPage * 0x10000 + addr, value);
+        if (vga) vga->kdWrite(m_inRamDiskPage, addr);
     } else if (m_inRamPagesMask2 && (addr >= 0x8000) && m_inRamPagesMask2 & (1 << ((addr & 0x6000) >> 13))) {
         autoWrite2(addr & 0xFFFF, value, 2);
         m_ramDisk2->writeByte(m_inRamDiskPage2 * 0x10000 + addr, value);
+        if (vga) vga->kdWrite(4 + m_inRamDiskPage2, addr);
     } else {
         if (addr >= 0x8000 && m_crtRenderer)
             m_crtRenderer->vidMemWriteNotify();
@@ -1617,8 +1623,76 @@ StereoSample VectorPcmSoundSource::getSample()
 }
 
 
-// ---- ComboLite rev5: двойной буфер VGA (порт 3Fh), см. Vector.h ----
+// ---- ComboLite rev5: двойной буфер VGA и блиттер (порт 3Fh), см. Vector.h ----
+#ifdef VECTOR_BLIT
+#include "combolite/blit_host.h"
+#define BH static_cast<BlitHost*>(m_blit)
+#endif
+
 VectorVgaDbuf* VectorVgaDbuf::s_inst = nullptr;
+
+void VectorVgaDbuf::setupBlit()
+{
+#ifdef VECTOR_BLIT
+    if (m_blit || !m_present)
+        return;
+    BlitHost* h = new BlitHost;
+    m_blit = h;
+    m_lsnap[0] = new uint8_t[256 * BLIT_ROW_BYTES]();
+    m_lsnap[1] = new uint8_t[256 * BLIT_ROW_BYTES]();
+    m_llive = new uint8_t[256 * BLIT_ROW_BYTES]();
+    h->cpu_hz = g_emulation->getFrequency();
+    AddressableDevice** kd = m_kd;
+    h->kd_rd = [kd](int p, uint16_t a) -> uint8_t {
+        AddressableDevice* d = kd[(p >> 2) & 1];
+        return d ? d->readByte((p & 3) * 0x10000 + a) : 0xFF;
+    };
+    h->kd_wr = [kd](int p, uint16_t a, uint8_t v) {
+        AddressableDevice* d = kd[(p >> 2) & 1];
+        if (d) d->writeByte((p & 3) * 0x10000 + a, v);
+    };
+    if (const char* e = getenv("EMU80_BLIT")) m_blitter = *e != '0';
+    if (const char* e = getenv("EMU80_BLIT_WAIT")) h->wait_esp = *e != '0';
+    if (const char* e = getenv("EMU80_BLIT_MBOX_US")) h->mbox_us = atoi(e);
+    h->esp_alive = m_blitter;
+    h->init();
+#else
+    m_blitter = false;
+#endif
+}
+
+
+void VectorVgaDbuf::kdWrite(int page, int addr)
+{
+#ifdef VECTOR_BLIT
+    if (m_blit) BH->kd_write(page, (uint32_t)addr);
+#else
+    (void)page; (void)addr;
+#endif
+}
+
+
+// следующий вызов operate(): проход снимка, переход показа, ESP (ящик, команды, опрос кольца)
+void VectorVgaDbuf::resched()
+{
+    uint64_t next = (uint64_t)-1;
+    if (m_phase == 1)
+        next = m_rowAt;
+    else if (m_phase == 2)
+        next = m_switchAt;
+#ifdef VECTOR_BLIT
+    if (m_blit && m_blitter) {
+        BlitHost* h = BH;
+        uint64_t now = g_emulation->getCurClock();
+        uint64_t b = (uint64_t)-1;
+        if (h->mbox_full) b = h->mbox_at;
+        if (h->ctx.active) { uint64_t t = h->esp_t > h->next_poll ? h->esp_t : h->next_poll; if (t < b) b = t; }
+        if (b != (uint64_t)-1 && b <= now) b = now + 1;
+        if (b < next) next = b;
+    }
+#endif
+    m_curClock = next;
+}
 
 VectorVgaDbuf::VectorVgaDbuf()
 {
@@ -1636,6 +1710,12 @@ VectorVgaDbuf::~VectorVgaDbuf()
 {
     if (s_inst == this)
         s_inst = nullptr;
+#ifdef VECTOR_BLIT
+    delete BH;
+#endif
+    delete[] m_lsnap[0];
+    delete[] m_lsnap[1];
+    delete[] m_llive;
 }
 
 
@@ -1661,6 +1741,12 @@ bool VectorVgaDbuf::setProperty(const std::string& propertyName, const EmuValues
     } else if (propertyName == "exact") {      // yes -- картинка VGA по строкам, как у платы
         m_exact = values[0].asString() == "yes";
         return true;
+    } else if (propertyName == "kd" || propertyName == "kd2") {   // квазидиски для ESP: страницы 0..3 / 4..7
+        m_kd[propertyName == "kd2"] = static_cast<AddressableDevice*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "blitter") {   // no -- ESP без блиттера (разряд g = 0)
+        m_blitter = values[0].asString() != "no";
+        return true;
     }
     return false;
 }
@@ -1672,7 +1758,11 @@ void VectorVgaDbuf::reset()
     m_phase = 0;
     m_busyFrom = 0;
     m_snapFull[0] = m_snapFull[1] = true;
-    m_curClock = -1;
+    m_layerOn = false;
+#ifdef VECTOR_BLIT
+    if (m_blit) BH->reset_machine();
+#endif
+    resched();
 }
 
 
@@ -1692,7 +1782,19 @@ bool VectorVgaDbuf::copyRow(int y)
 
 void VectorVgaDbuf::start(uint64_t t)
 {
+    if (!m_busyFrom)
+        m_busyFrom = t + 1;
+#ifdef VECTOR_BLIT
+    // «кадр готов для обоих слоёв»: снимок -- после того, как ESP выполнит кольцо
+    if (m_layerOn && m_blit && BH->wait_esp)
+        t = BH->drain(t);
+#endif
     m_q = m_par ^ 1;
+    m_lsnapOn[m_q] = m_layerOn;
+#ifdef VECTOR_BLIT
+    if (m_layerOn && m_blit)
+        BH->snapshot(m_lsnap[m_q]);
+#endif
     m_snapScroll[m_q] = m_renderer ? m_renderer->lineOffset() : 0xFF;
     for (int i = 0; i < 0x8000; i++)
         m_snap[m_q][i] = m_ram->readByte(0x8000 + i);
@@ -1703,7 +1805,7 @@ void VectorVgaDbuf::start(uint64_t t)
     if (!m_busyFrom)
         m_busyFrom = t + 1;
     ++m_ready;
-    m_curClock = t;                          // operate() поведёт проход
+    resched();                               // operate() поведёт проход
 }
 
 
@@ -1762,12 +1864,10 @@ void VectorVgaDbuf::update()
 void VectorVgaDbuf::operate()
 {
     update();
-    if (m_phase == 1)
-        m_curClock = m_rowAt;
-    else if (m_phase == 2)
-        m_curClock = m_switchAt;
-    else
-        m_curClock = -1;
+#ifdef VECTOR_BLIT
+    if (m_blit) BH->advance(g_emulation->getCurClock());
+#endif
+    resched();
 }
 
 
@@ -1787,8 +1887,14 @@ uint8_t VectorVgaDbuf::readByte(int)
 {
     if (!m_present || !m_ram)
         return 0xFF;
+    setupBlit();
     update();
-    return 0x50 | (busy() ? 2 : 0) | (m_mode ? 1 : 0);
+    int mg = 0;
+#ifdef VECTOR_BLIT
+    if (m_blit) mg = BH->in_bits(g_emulation->getCurClock());
+#endif
+    resched();
+    return 0x50 | mg | (busy() ? 2 : 0) | (m_mode ? 1 : 0);
 }
 
 
@@ -1796,9 +1902,16 @@ void VectorVgaDbuf::writeByte(int, uint8_t value)
 {
     if (!m_present || !m_ram)
         return;
+    setupBlit();
     update();
-    if (value & 0x80)                        // почтовый ящик блиттера: не сделан
+    if (value & 0x80) {                      // почтовый ящик ESP
+#ifdef VECTOR_BLIT
+        if (m_blit) BH->mbox_write(g_emulation->getCurClock(), value);
+#endif
+        resched();
         return;
+    }
+    m_layerOn = (value & 4) && m_blitter && m_blit;   // слой без живой ESP ПЛИС не включает
     if (!(value & 1)) {
         if (m_busyFrom) {
             m_busyClocks += g_emulation->getCurClock() - (m_busyFrom - 1);
@@ -1807,16 +1920,13 @@ void VectorVgaDbuf::writeByte(int, uint8_t value)
         m_mode = m_pendReady = false;
         m_phase = 0;
         m_snapFull[0] = m_snapFull[1] = true;
-        return;
-    }
-    if (!m_mode) {
+    } else if (!m_mode) {
         m_mode = true;
         m_snapFull[0] = m_snapFull[1] = true;
         ready();
-        return;
-    }
-    if (value & 2)
+    } else if (value & 2)
         ready();
+    resched();
 }
 
 
@@ -1827,24 +1937,28 @@ void VectorVgaDbuf::render(uint8_t* idx)
         return;
     }
     update();
-    uint8_t scroll = (m_mode && m_shown) ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
+    bool snap = m_mode && m_shown;
+    uint8_t scroll = snap ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
+    // слой блиттера: в режиме буфера -- снятый с половиной, без режима -- показываемая страница сейчас
+    const uint8_t* lay = nullptr;
+#ifdef VECTOR_BLIT
+    if (snap) { if (m_lsnapOn[m_par]) lay = m_lsnap[m_par]; }
+    else if (m_layerOn && m_blit) { BH->advance(g_emulation->getCurClock()); BH->snapshot(m_llive); lay = m_llive; }
+#endif
     for (int y = 0; y < 256; y++) {
         int r = (scroll - y) & 0xFF;
+        const uint8_t* lr = lay ? lay + r * 160 : nullptr;
         for (int c = 0; c < 32; c++) {
             uint8_t p[4];
             for (int k = 0; k < 4; k++) {
                 int a = k * 0x2000 + c * 256 + r;
-                p[k] = (m_mode && m_shown) ? (m_exact ? m_half : m_snap)[m_par][a] : m_ram->readByte(0x8000 + a);
+                p[k] = snap ? (m_exact ? m_half : m_snap)[m_par][a] : m_ram->readByte(0x8000 + a);
+                if (lr)                          // свод: (процессор & ~маска) | блиттер
+                    p[k] = (uint8_t)((p[k] & ~lr[c * 5]) | lr[c * 5 + 1 + k]);
             }
             for (int b = 7; b >= 0; b--)
                 *idx++ = ((p[0] >> b) & 1) << 3 | ((p[1] >> b) & 1) << 2 | ((p[2] >> b) & 1) << 1 | ((p[3] >> b) & 1);
         }
-    }
-    if (m_layerOn) {                             // сведение со слоем блиттера
-        idx -= 256 * 256;
-        for (int i = 0; i < 256 * 256; i++)
-            if (m_layerMask[i])
-                idx[i] = m_layer[i] & 15;
     }
 }
 
@@ -1856,5 +1970,25 @@ std::string VectorVgaDbuf::stat()
     snprintf(b, sizeof b, "{\"present\":%d,\"mode\":%d,\"busy\":%d,\"ready\":%u,\"shown\":%u,\"readyBusy\":%u,\"violBytes\":%u,\"violFrames\":%u,\"lastRows\":%u,\"busyMs\":%.1f}",
              m_present, m_mode, (int)busy(), m_ready, m_shown, m_readyBusy, m_violBytes, m_violFrames, m_lastRows,
              m_busyClocks * 1000.0 / g_emulation->getFrequency());
+    return std::string(b) + blitStat();
+}
+
+
+// счётчики блиттера: дописываются к stat() как второй объект JSON
+std::string VectorVgaDbuf::blitStat()
+{
+#ifdef VECTOR_BLIT
+    if (!m_blit)
+        return "";
+    const blit_ctx& c = BH->ctx;
+    char b[600];
+    snprintf(b, sizeof b, "\n{\"blitter\":%d,\"layer\":%d,\"active\":%d,\"cmds\":%u,\"shows\":%u,\"errors\":%u,\"err\":%d,"
+             "\"cacheHit\":%u,\"cacheMiss\":%u,\"mem\":%u,\"frameUs\":%u,\"frameUsMax\":%u,\"waits\":%u,\"waitUsMax\":%llu}",
+             (int)m_blitter, (int)m_layerOn, (int)c.active, c.st.cmds, c.st.shows, c.st.errors, c.err, c.st.cache_hit,
+             c.st.cache_miss, c.mem_used, c.st.frame_ns_last / 1000, c.st.frame_ns_max / 1000, BH->n_wait,
+             (unsigned long long)(BH->wait_max * 1000000ull / BH->cpu_hz));
     return b;
+#else
+    return "";
+#endif
 }

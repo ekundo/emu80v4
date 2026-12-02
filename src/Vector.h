@@ -492,6 +492,8 @@ class VectorVgaDbuf : public AddressableDevice, public IActive
         std::string stat();
         static VectorVgaDbuf* instance() {return s_inst;}
         bool present() {return m_present && m_ram;}
+        void kdWrite(int page, int addr);        // запись процессора в квазидиск: страница 0..7 ({КД, страница})
+        std::string blitStat();
 
         static EmuObject* create(const EmuValuesList&) {return new VectorVgaDbuf();}
 
@@ -513,10 +515,17 @@ class VectorVgaDbuf : public AddressableDevice, public IActive
         uint8_t m_snapScroll[2] = {0xFF, 0xFF};
         bool m_snapFull[2] = {true, true};
         uint32_t m_ready = 0, m_shown = 0, m_readyBusy = 0, m_violBytes = 0, m_violFrames = 0, m_lastRows = 0;
-        // второй холст (слой блиттера, ред. 2 спецификации): 256x256 по 4 разряда и маска, сводится при показе; пока пуст
-        uint8_t m_layer[256 * 256] = {};
-        uint8_t m_layerMask[256 * 256] = {};
-        bool m_layerOn = false;
+        // блиттер (VGA-DBUF-BLIT.md ред. 3, раздел 3): ядро ESP и модель ESP (combolite/blit_host.h); слой сводится
+        // по строкам памяти: (процессор & ~маска) | блиттер. В режиме буфера слой снимается вместе с половиной
+        bool m_layerOn = false;                  // разряд 2 последней записи OUT 3Fh (и ESP жива)
+        bool m_blitter = true;                   // ESP с блиттером есть (разряд g); blitter = no или EMU80_BLIT=0
+        AddressableDevice* m_kd[2] = {nullptr, nullptr};   // квазидиски: страницы 0..3 и 4..7
+        bool m_lsnapOn[2] = {false, false};
+        uint8_t* m_lsnap[2] = {nullptr, nullptr};   // 256 строк x 160 байт
+        uint8_t* m_llive = nullptr;
+        void* m_blit = nullptr;                  // BlitHost
+        void setupBlit();
+        void resched();
 
         bool busy() {return m_phase != 0 || m_pendReady;}
         void update();
