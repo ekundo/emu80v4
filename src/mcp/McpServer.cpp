@@ -792,17 +792,19 @@ namespace
     json Tool_VgaScreen(const json& args)
     {
         std::string b64, err, st, raw;
-        const bool wantRaw = args.value("raw", false);   // raw: индексы цветов 256x256 (base64) отдельным текстом
+        const bool wantRaw = args.value("raw", false);   // raw: индексы цветов (base64) отдельным текстом
+        const bool w512 = args.value("w512", false);     // w512: кадр 512x256 (режим 512 «Вектора» -- по точкам 512)
         const bool ok = mcp::Run([&]
         {
             VectorVgaDbuf* v = VectorVgaDbuf::instance();
             if (!v) { err = "this platform has no ComboLite VGA (VectorVgaDbuf)"; return; }
-            static uint8_t idx[256 * 256];
-            v->render(idx);
-            if (wantRaw) raw = Base64(idx, sizeof idx);
+            static uint8_t idx[512 * 256];
+            const int W = w512 ? 512 : 256;
+            if (w512) v->render512(idx); else v->render(idx);
+            if (wantRaw) raw = Base64(idx, (size_t)W * 256);
             const uint8_t* pal = v->renderer() ? v->renderer()->rawPalette() : nullptr;
-            std::vector<uint32_t> rgba(256 * 256);
-            for (int i = 0; i < 256 * 256; ++i) {
+            std::vector<uint32_t> rgba((size_t)W * 256);
+            for (int i = 0; i < W * 256; ++i) {
                 uint8_t w = pal ? pal[idx[i]] : (uint8_t)(idx[i] * 17);
                 uint8_t r = (w & 7) * 255 / 7, g = ((w >> 3) & 7) * 255 / 7, b = (w >> 6) * 255 / 3;
                 rgba[i] = r | (g << 8) | (b << 16) | (0xFFu << 24);
@@ -812,7 +814,7 @@ namespace
                 auto* vec = static_cast<std::vector<uint8_t>*>(ctx);
                 vec->insert(vec->end(), static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + sz);
             };
-            if (!stbi_write_png_to_func(writeCb, &pngBuf, 256, 256, 4, rgba.data(), 256 * 4)) { err = "failed to encode PNG"; return; }
+            if (!stbi_write_png_to_func(writeCb, &pngBuf, W, 256, 4, rgba.data(), W * 4)) { err = "failed to encode PNG"; return; }
             b64 = Base64(pngBuf.data(), pngBuf.size());
             st = v->stat();
         });
@@ -2091,7 +2093,7 @@ namespace
             "snapshot, otherwise the video memory now. The text block has counters (mode, busy, ready, shown, "
             "readyBusy, violBytes: video writes while busy) and the blitter counters. raw = true adds the 256x256 "
             "colour indices (base64, text starting with 'idx:').",
-            json{ { "type", "object" }, { "properties", { { "raw", { { "type", "boolean" } } } } } },
+            json{ { "type", "object" }, { "properties", { { "raw", { { "type", "boolean" } } }, { "w512", { { "type", "boolean" } } } } } },
             &Tool_VgaScreen
         });
 

@@ -552,16 +552,17 @@ void VectorRenderer::renderFrame()
         }
     }
 
-    // плата ComboLite rev5 с двойным буфером VGA: основное окно показывает её кадр VGA (точка VGA -- две точки 512)
+    // плата ComboLite rev5 с двойным буфером VGA: основное окно показывает её кадр VGA, 512 точек в строке (режим 512
+    // «Вектора» -- по точкам, в режиме 256 точка VGA -- две)
     VectorVgaDbuf* vga = VectorVgaDbuf::instance();
     if (vga && vga->present()) {
-        static uint8_t idx[256 * 256];
-        vga->render(idx);
+        static uint8_t idx[512 * 256];
+        vga->render512(idx);
         uint32_t* dst = m_pixelData + (m_showBorder ? 626 * 16 + 57 : 0);
         int stride = m_showBorder ? 626 : 512;
         for (int y = 0; y < 256; y++, dst += stride)
-            for (int x = 0; x < 256; x++)
-                dst[2 * x] = dst[2 * x + 1] = m_palette[idx[y * 256 + x]];
+            for (int x = 0; x < 512; x++)
+                dst[x] = m_palette[idx[y * 512 + x]];
     }
 }
 
@@ -1796,6 +1797,7 @@ void VectorVgaDbuf::start(uint64_t t)
 #endif
     m_q = m_par ^ 1;
     m_lsnapOn[m_q] = m_layerOn;
+    m_snapM512[m_q] = m_renderer && m_renderer->mode512();
 #ifdef VECTOR_BLIT
     if (m_layerOn && m_blit)
         BH->snapshot(m_lsnap[m_q]);
@@ -1937,11 +1939,31 @@ void VectorVgaDbuf::writeByte(int, uint8_t value)
 
 void VectorVgaDbuf::render(uint8_t* idx)
 {
+    renderAny(idx, false);
+}
+
+
+void VectorVgaDbuf::render512(uint8_t* idx)
+{
+    renderAny(idx, true);
+}
+
+
+bool VectorVgaDbuf::shownMode512()
+{
+    update();
+    return (m_mode && m_shown) ? m_snapM512[m_par] : (m_renderer && m_renderer->mode512());
+}
+
+
+void VectorVgaDbuf::renderAny(uint8_t* idx, bool w512)
+{
     if (!m_ram) {
-        memset(idx, 0, 256 * 256);
+        memset(idx, 0, w512 ? 512 * 256 : 256 * 256);
         return;
     }
     update();
+    bool m512 = shownMode512();
     bool snap = m_mode && m_shown;
     uint8_t scroll = snap ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
     // слой блиттера: в режиме буфера -- снятый с половиной, без режима -- показываемая страница сейчас
@@ -1952,17 +1974,30 @@ void VectorVgaDbuf::render(uint8_t* idx)
 #endif
     for (int y = 0; y < 256; y++) {
         int r = (scroll - y) & 0xFF;
-        const uint8_t* lr = lay ? lay + r * 160 : nullptr;
+        const uint8_t* lr = lay ? lay + r * 192 : nullptr;
         for (int c = 0; c < 32; c++) {
             uint8_t p[4];
             for (int k = 0; k < 4; k++) {
                 int a = k * 0x2000 + c * 256 + r;
                 p[k] = snap ? (m_exact ? m_half : m_snap)[m_par][a] : m_ram->readByte(0x8000 + a);
-                if (lr)                          // свод: (процессор & ~маска) | блиттер
-                    p[k] = (uint8_t)((p[k] & ~lr[c * 5]) | lr[c * 5 + 1 + k]);
+                if (lr) {                        // свод по парам планов: (процессор & ~M01/M23) | P (кусок 48 байт)
+                    const uint8_t* q = lr + c * 6;
+                    static const int mo[4] = {0, 0, 3, 3}, po[4] = {1, 2, 4, 5};
+                    p[k] = (uint8_t)((p[k] & ~q[mo[k]]) | q[po[k]]);
+                }
             }
-            for (int b = 7; b >= 0; b--)
-                *idx++ = ((p[0] >> b) & 1) << 3 | ((p[1] >> b) & 1) << 2 | ((p[2] >> b) & 1) << 1 | ((p[3] >> b) & 1);
+            for (int b = 7; b >= 0; b--) {
+                uint8_t i4 = ((p[0] >> b) & 1) << 3 | ((p[1] >> b) & 1) << 2 | ((p[2] >> b) & 1) << 1 | ((p[3] >> b) & 1);
+                if (!w512)
+                    *idx++ = i4;
+                else if (m512) {
+                    *idx++ = i4 & 3;
+                    *idx++ = i4 & 12;
+                } else {
+                    *idx++ = i4;
+                    *idx++ = i4;
+                }
+            }
         }
     }
 }

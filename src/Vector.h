@@ -67,6 +67,7 @@ class VectorRenderer : public CrtRenderer, public IActive
 
         void setBorderColor(uint8_t color);
         void set512pxMode(bool mode512);
+        bool mode512() {return m_mode512px;}     // режим 512 сейчас (для снимка VGA ComboLite)
         void setLineOffset(uint8_t lineOffset);
         void setPaletteColor(uint8_t color);
         void vidMemWriteNotify();
@@ -488,6 +489,10 @@ class VectorVgaDbuf : public AddressableDevice, public IActive
 
         // 256x256 индексов цвета (разряд 3 -- план 8000h); палитра -- renderer()->rawPalette()
         void render(uint8_t* idx);
+        // 512x256 индексов: в режиме 512 «Вектора» чётная точка -- {0,0,C000h,E000h}, нечётная -- {8000h,A000h,0,0}
+        // (hdl/vid_play.v), в режиме 256 точка 256 повторена
+        void render512(uint8_t* idx);
+        bool shownMode512();
         VectorRenderer* renderer() {return m_renderer;}
         std::string stat();
         static VectorVgaDbuf* instance() {return s_inst;}
@@ -521,6 +526,8 @@ class VectorVgaDbuf : public AddressableDevice, public IActive
         bool m_blitter = false;                  // ESP с блиттером (разряд g): по умолчанию нет; vga.blitter = yes или EMU80_BLIT=1
         AddressableDevice* m_kd[2] = {nullptr, nullptr};   // квазидиски: страницы 0..3 и 4..7
         bool m_lsnapOn[2] = {false, false};
+        bool m_snapM512[2] = {false, false};     // режим 512 «Вектора» в момент снимка
+        void renderAny(uint8_t* idx, bool w512);
         uint8_t* m_lsnap[2] = {nullptr, nullptr};   // 256 строк x 160 байт
         uint8_t* m_llive = nullptr;
         void* m_blit = nullptr;                  // BlitHost
