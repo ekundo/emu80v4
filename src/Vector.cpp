@@ -1603,3 +1603,173 @@ StereoSample VectorPcmSoundSource::getSample()
     m_initClock = g_emulation->getCurClock();
     return res;
 }
+
+
+// ---- ComboLite rev5: двойной буфер VGA (порт 3Fh), см. Vector.h ----
+VectorVgaDbuf* VectorVgaDbuf::s_inst = nullptr;
+
+VectorVgaDbuf::VectorVgaDbuf()
+{
+    s_inst = this;
+    const char* e = getenv("EMU80_VGA_DBUF");
+    if (e && *e == '1')
+        m_present = true;
+}
+
+
+VectorVgaDbuf::~VectorVgaDbuf()
+{
+    if (s_inst == this)
+        s_inst = nullptr;
+}
+
+
+bool VectorVgaDbuf::setProperty(const std::string& propertyName, const EmuValuesList& values)
+{
+    if (AddressableDevice::setProperty(propertyName, values))
+        return true;
+    if (propertyName == "ram") {
+        m_ram = static_cast<AddressableDevice*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "renderer") {
+        m_renderer = dynamic_cast<VectorRenderer*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "present") {
+        if (values[0].asString() == "yes" || values[0].asString() == "no") {
+            const char* e = getenv("EMU80_VGA_DBUF");
+            m_present = (e && *e) ? *e == '1' : values[0].asString() == "yes";
+            return true;
+        }
+    } else if (propertyName == "hz") {
+        m_hz = values[0].asInt();
+        return true;
+    }
+    return false;
+}
+
+
+void VectorVgaDbuf::reset()
+{
+    m_mode = m_busy = false;                 // сброс машины выключает режим
+    m_snapFull[0] = m_snapFull[1] = true;
+}
+
+
+void VectorVgaDbuf::update()
+{
+    if (!m_busy || g_emulation->getCurClock() < m_switchAt)
+        return;
+    m_busy = false;
+    m_busyClocks += m_switchAt - m_busyFrom;
+    m_par = m_pend;
+    ++m_shown;
+    uint32_t d = 0;
+    for (int i = 0; i < 0x8000; i++)
+        if (m_snap[m_par][i] != m_ram->readByte(0x8000 + i))
+            ++d;
+    if (d) {
+        m_violBytes += d;
+        ++m_violFrames;
+    }
+}
+
+
+void VectorVgaDbuf::take()
+{
+    int q = m_par ^ 1;
+    uint32_t rows = 0;
+    if (m_snapFull[q])
+        rows = 256;
+    else
+        for (int r = 0; r < 256; r++) {
+            bool dirty = false;
+            for (int a = r; a < 0x8000 && !dirty; a += 256)
+                dirty = m_snap[q][a] != m_ram->readByte(0x8000 + a);
+            if (dirty)
+                ++rows;
+        }
+    for (int i = 0; i < 0x8000; i++)
+        m_snap[q][i] = m_ram->readByte(0x8000 + i);
+    m_snapFull[q] = false;
+    m_snapScroll[q] = m_renderer ? m_renderer->lineOffset() : 0xFF;
+    m_lastRows = rows;
+    uint64_t f = g_emulation->getFrequency(), now = g_emulation->getCurClock();
+    uint64_t done = now + f * (330 + rows * 48) / 3000000;
+    uint64_t period = f / m_hz;
+    m_switchAt = (done / period + 1) * period;
+    m_busy = true;
+    m_busyFrom = now;
+    m_pend = q;
+    ++m_ready;
+}
+
+
+uint8_t VectorVgaDbuf::readByte(int)
+{
+    if (!m_present || !m_ram)
+        return 0xFF;
+    update();
+    return 0x50 | (m_busy ? 2 : 0) | (m_mode ? 1 : 0);
+}
+
+
+void VectorVgaDbuf::writeByte(int, uint8_t value)
+{
+    if (!m_present || !m_ram)
+        return;
+    update();
+    if (value & 0x80)                        // почтовый ящик блиттера: не сделан
+        return;
+    if (!(value & 1)) {
+        if (m_busy)
+            m_busyClocks += g_emulation->getCurClock() - m_busyFrom;
+        m_mode = m_busy = false;
+        m_snapFull[0] = m_snapFull[1] = true;
+        return;
+    }
+    if (!m_mode) {
+        m_mode = true;
+        m_snapFull[0] = m_snapFull[1] = true;
+        if (m_busy) { ++m_readyBusy; return; }
+        take();
+        return;
+    }
+    if (value & 2) {
+        if (m_busy) { ++m_readyBusy; return; }
+        take();
+    }
+}
+
+
+void VectorVgaDbuf::render(uint8_t* idx)
+{
+    if (!m_ram) {
+        memset(idx, 0, 256 * 256);
+        return;
+    }
+    update();
+    uint8_t scroll = m_mode ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
+    for (int y = 0; y < 256; y++) {
+        int r = (scroll - y) & 0xFF;
+        for (int c = 0; c < 32; c++) {
+            uint8_t p[4];
+            for (int k = 0; k < 4; k++) {
+                int a = k * 0x2000 + c * 256 + r;
+                p[k] = m_mode ? m_snap[m_par][a] : m_ram->readByte(0x8000 + a);
+            }
+            for (int b = 7; b >= 0; b--)
+                *idx++ = ((p[0] >> b) & 1) << 3 | ((p[1] >> b) & 1) << 2 | ((p[2] >> b) & 1) << 1 | ((p[3] >> b) & 1);
+        }
+    }
+}
+
+
+std::string VectorVgaDbuf::stat()
+{
+    update();
+    char b[400];
+    snprintf(b, sizeof b, "{\"present\":%d,\"mode\":%d,\"busy\":%d,\"ready\":%u,\"shown\":%u,\"readyBusy\":%u,\"violBytes\":%u,\"violFrames\":%u,\"lastRows\":%u,\"busyMs\":%.1f}",
+             m_present, m_mode, m_busy, m_ready, m_shown, m_readyBusy, m_violBytes, m_violFrames, m_lastRows,
+             m_busyClocks * 1000.0 / g_emulation->getFrequency());
+    return b;
+}

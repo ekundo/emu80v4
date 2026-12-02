@@ -28,6 +28,7 @@
 #include "../KbdLayout.h"
 #include "../KbdTapper.h"
 #include "../MouseDevice.h"
+#include "../Vector.h"
 
 #include "McpServer.h"
 #include "McpMarshal.h"
@@ -783,6 +784,42 @@ namespace
         };
 
         return result;
+    }
+
+    // ================================================================
+    // Tool: vga_screen -- картинка VGA платы ComboLite rev5 (двойной буфер, порт 3Fh): 256x256 PNG
+    // ================================================================
+    json Tool_VgaScreen(const json& /*args*/)
+    {
+        std::string b64, err, st;
+        const bool ok = mcp::Run([&]
+        {
+            VectorVgaDbuf* v = VectorVgaDbuf::instance();
+            if (!v) { err = "this platform has no ComboLite VGA (VectorVgaDbuf)"; return; }
+            static uint8_t idx[256 * 256];
+            v->render(idx);
+            const uint8_t* pal = v->renderer() ? v->renderer()->rawPalette() : nullptr;
+            std::vector<uint32_t> rgba(256 * 256);
+            for (int i = 0; i < 256 * 256; ++i) {
+                uint8_t w = pal ? pal[idx[i]] : (uint8_t)(idx[i] * 17);
+                uint8_t r = (w & 7) * 255 / 7, g = ((w >> 3) & 7) * 255 / 7, b = (w >> 6) * 255 / 3;
+                rgba[i] = r | (g << 8) | (b << 16) | (0xFFu << 24);
+            }
+            std::vector<uint8_t> pngBuf;
+            auto writeCb = [](void* ctx, void* data, int sz) {
+                auto* vec = static_cast<std::vector<uint8_t>*>(ctx);
+                vec->insert(vec->end(), static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + sz);
+            };
+            if (!stbi_write_png_to_func(writeCb, &pngBuf, 256, 256, 4, rgba.data(), 256 * 4)) { err = "failed to encode PNG"; return; }
+            b64 = Base64(pngBuf.data(), pngBuf.size());
+            st = v->stat();
+        });
+        if (!ok) throw std::runtime_error("emulator main thread is not ready");
+        if (!err.empty()) throw std::runtime_error(err);
+        return json{ { "_content", json::array({
+            json{ { "type", "image" }, { "data", b64 }, { "mimeType", "image/png" } },
+            json{ { "type", "text" }, { "text", st } },
+        })} };
     }
 
     // ================================================================
@@ -2042,6 +2079,15 @@ namespace
             "Returns MCP image content block.",
             json{ { "type", "object" }, { "properties", json::object() } },
             &Tool_Screen
+        });
+
+        tools.push_back({
+            "vga_screen",
+            "ComboLite rev5 VGA output (double buffer, port 3Fh) as a 256x256 PNG: in double-buffer mode the shown "
+            "snapshot, otherwise the video memory now. The text block has counters (mode, busy, ready, shown, "
+            "readyBusy, violBytes: video writes while busy).",
+            json{ { "type", "object" }, { "properties", json::object() } },
+            &Tool_VgaScreen
         });
 
         tools.push_back({
