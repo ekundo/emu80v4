@@ -81,6 +81,13 @@
     </widget>
    </item>
    <item>
+    <widget class="QCheckBox" name="vgaCheckBox">
+     <property name="text">
+      <string notr="true">ComboLite VGA (double buffer, port 3Fh)</string>
+     </property>
+    </widget>
+   </item>
+   <item>
     <spacer name="verticalSpacer">
      <property name="orientation">
       <enum>Qt::Vertical</enum>
@@ -102,6 +109,7 @@
   <tabstop>eramRadioButton</tabstop>
   <tabstop>tsCheckBox</tabstop>
   <tabstop>mouseCheckBox</tabstop>
+  <tabstop>vgaCheckBox</tabstop>
  </tabstops>
  <resources/>
  <connections/>

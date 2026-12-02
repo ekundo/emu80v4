@@ -357,10 +357,12 @@ void VectorConfigWidget::loadConfig()
     m_defValues["CFG_EDD"] = "EDD";
     m_defValues["CFG_TS"] = "OFF";
     m_defValues["CFG_MOUSE"] = "OFF";
+    m_defValues["CFG_VGA"] = "OFF";
 
     optBegin();
     ui->tsCheckBox->setChecked(optLoad("CFG_TS").toString() == "ON");
     ui->mouseCheckBox->setChecked(optLoad("CFG_MOUSE").toString() == "ON");
+    ui->vgaCheckBox->setChecked(optLoad("CFG_VGA").toString() == "ON");
     QString val = optLoad("CFG_EDD").toString();
     optEnd();
 
@@ -390,6 +392,7 @@ void VectorConfigWidget::saveConfig()
     optSave("CFG_EDD", val);
     optSave("CFG_TS", ui->tsCheckBox->isChecked() ? "ON" : "OFF");
     optSave("CFG_MOUSE", ui->mouseCheckBox->isChecked() ? "ON" : "OFF");
+    optSave("CFG_VGA", ui->vgaCheckBox->isChecked() ? "ON" : "OFF");
     optEnd();
 }
 
@@ -399,6 +402,7 @@ void VectorConfigWidget::setDefaults()
     ui->edd1RadioButton->setChecked(m_defValues["CFG_EDD"] == "EDD");
     ui->tsCheckBox->setChecked(m_defValues["CFG_TS"] == "ON");
     ui->mouseCheckBox->setChecked(m_defValues["CFG_MOUSE"] == "ON");
+    ui->vgaCheckBox->setChecked(m_defValues["CFG_VGA"] == "ON");
 }
 
 

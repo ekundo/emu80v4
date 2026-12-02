@@ -491,6 +491,7 @@ class VectorVgaDbuf : public AddressableDevice, public IActive
         VectorRenderer* renderer() {return m_renderer;}
         std::string stat();
         static VectorVgaDbuf* instance() {return s_inst;}
+        bool present() {return m_present && m_ram;}
 
         static EmuObject* create(const EmuValuesList&) {return new VectorVgaDbuf();}
 

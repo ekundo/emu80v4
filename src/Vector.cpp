@@ -545,6 +545,18 @@ void VectorRenderer::renderFrame()
             ptr += 626;
         }
     }
+
+    // плата ComboLite rev5 с двойным буфером VGA: основное окно показывает её кадр VGA (точка VGA -- две точки 512)
+    VectorVgaDbuf* vga = VectorVgaDbuf::instance();
+    if (vga && vga->present()) {
+        static uint8_t idx[256 * 256];
+        vga->render(idx);
+        uint32_t* dst = m_pixelData + (m_showBorder ? 626 * 16 + 57 : 0);
+        int stride = m_showBorder ? 626 : 512;
+        for (int y = 0; y < 256; y++, dst += stride)
+            for (int x = 0; x < 256; x++)
+                dst[2 * x] = dst[2 * x + 1] = m_palette[idx[y * 256 + x]];
+    }
 }
 
 
