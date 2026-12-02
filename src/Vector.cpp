@@ -1614,6 +1614,9 @@ VectorVgaDbuf::VectorVgaDbuf()
     const char* e = getenv("EMU80_VGA_DBUF");
     if (e && *e == '1')
         m_present = true;
+    const char* x = getenv("EMU80_VGA_EXACT");
+    if (x && *x == '1')
+        m_exact = true;
 }
 
 
@@ -1643,6 +1646,9 @@ bool VectorVgaDbuf::setProperty(const std::string& propertyName, const EmuValues
     } else if (propertyName == "hz") {
         m_hz = values[0].asInt();
         return true;
+    } else if (propertyName == "exact") {      // yes -- картинка VGA по строкам, как у платы
+        m_exact = values[0].asString() == "yes";
+        return true;
     }
     return false;
 }
@@ -1650,57 +1656,118 @@ bool VectorVgaDbuf::setProperty(const std::string& propertyName, const EmuValues
 
 void VectorVgaDbuf::reset()
 {
-    m_mode = m_busy = false;                 // сброс машины выключает режим
+    m_mode = m_pendReady = false;            // сброс машины выключает режим
+    m_phase = 0;
+    m_busyFrom = 0;
     m_snapFull[0] = m_snapFull[1] = true;
+    m_curClock = -1;
 }
 
 
+// строка y снимка: из видеопамяти в половину m_q, если она грязная для этой половины
+bool VectorVgaDbuf::copyRow(int y)
+{
+    int r = (m_snapScroll[m_q] - y) & 0xFF;
+    bool dirty = m_snapFull[m_q];
+    for (int a = r; a < 0x8000 && !dirty; a += 256)
+        dirty = m_half[m_q][a] != m_ram->readByte(0x8000 + a);
+    if (dirty)
+        for (int a = r; a < 0x8000; a += 256)
+            m_half[m_q][a] = m_ram->readByte(0x8000 + a);
+    return dirty;
+}
+
+
+void VectorVgaDbuf::start(uint64_t t)
+{
+    m_q = m_par ^ 1;
+    m_snapScroll[m_q] = m_renderer ? m_renderer->lineOffset() : 0xFF;
+    for (int i = 0; i < 0x8000; i++)
+        m_snap[m_q][i] = m_ram->readByte(0x8000 + i);
+    m_phase = 1;
+    m_row = 0;
+    m_rowAt = t;
+    m_curRows = 0;
+    if (!m_busyFrom)
+        m_busyFrom = t + 1;
+    ++m_ready;
+    m_curClock = t;                          // operate() поведёт проход
+}
+
+
+// Как hdl/fb_snap.v: проход по строкам 0..255 (грязная -- 48 тактов 3 МГц, чистая -- 1), переход показа с начала
+// следующего кадра VGA, отложенный «кадр готов» (очередь глубиной один) -- сразу после перехода
 void VectorVgaDbuf::update()
 {
-    if (!m_busy || g_emulation->getCurClock() < m_switchAt)
+    uint64_t f = g_emulation->getFrequency(), now = g_emulation->getCurClock();
+    for (;;) {
+        if (m_phase == 1) {
+            while (m_row < 256 && m_rowAt <= now) {
+                bool d = copyRow(m_row++);
+                if (d)
+                    ++m_curRows;
+                m_rowAt += f * (d ? 48 : 1) / 3000000;
+            }
+            if (m_row < 256)
+                return;
+            m_snapFull[m_q] = false;
+            m_lastRows = m_curRows;
+            uint64_t period = f / m_hz;
+            m_switchAt = (m_rowAt / period + 1) * period;
+            m_phase = 2;
+        }
+        if (m_phase == 2) {
+            if (now < m_switchAt)
+                return;
+            m_par = m_q;
+            ++m_shown;
+            m_phase = 0;
+            if (!m_exact) {
+                uint32_t d = 0;
+                for (int i = 0; i < 0x8000; i++)
+                    if (m_snap[m_par][i] != m_ram->readByte(0x8000 + i))
+                        ++d;
+                if (d) {
+                    m_violBytes += d;
+                    ++m_violFrames;
+                }
+            }
+            if (m_pendReady) {
+                m_pendReady = false;
+                start(m_switchAt);
+                continue;
+            }
+            if (m_busyFrom) {
+                m_busyClocks += m_switchAt - (m_busyFrom - 1);
+                m_busyFrom = 0;
+            }
+        }
         return;
-    m_busy = false;
-    m_busyClocks += m_switchAt - m_busyFrom;
-    m_par = m_pend;
-    ++m_shown;
-    uint32_t d = 0;
-    for (int i = 0; i < 0x8000; i++)
-        if (m_snap[m_par][i] != m_ram->readByte(0x8000 + i))
-            ++d;
-    if (d) {
-        m_violBytes += d;
-        ++m_violFrames;
     }
 }
 
 
-void VectorVgaDbuf::take()
+void VectorVgaDbuf::operate()
 {
-    int q = m_par ^ 1;
-    uint32_t rows = 0;
-    if (m_snapFull[q])
-        rows = 256;
+    update();
+    if (m_phase == 1)
+        m_curClock = m_rowAt;
+    else if (m_phase == 2)
+        m_curClock = m_switchAt;
     else
-        for (int r = 0; r < 256; r++) {
-            bool dirty = false;
-            for (int a = r; a < 0x8000 && !dirty; a += 256)
-                dirty = m_snap[q][a] != m_ram->readByte(0x8000 + a);
-            if (dirty)
-                ++rows;
-        }
-    for (int i = 0; i < 0x8000; i++)
-        m_snap[q][i] = m_ram->readByte(0x8000 + i);
-    m_snapFull[q] = false;
-    m_snapScroll[q] = m_renderer ? m_renderer->lineOffset() : 0xFF;
-    m_lastRows = rows;
-    uint64_t f = g_emulation->getFrequency(), now = g_emulation->getCurClock();
-    uint64_t done = now + f * (330 + rows * 48) / 3000000;
-    uint64_t period = f / m_hz;
-    m_switchAt = (done / period + 1) * period;
-    m_busy = true;
-    m_busyFrom = now;
-    m_pend = q;
-    ++m_ready;
+        m_curClock = -1;
+}
+
+
+void VectorVgaDbuf::ready()
+{
+    if (busy()) {
+        ++m_readyBusy;                       // в очередь глубиной один (несколько сливаются) -- справка
+        m_pendReady = true;
+        return;
+    }
+    start(g_emulation->getCurClock());
+    update();
 }
 
 
@@ -1709,7 +1776,7 @@ uint8_t VectorVgaDbuf::readByte(int)
     if (!m_present || !m_ram)
         return 0xFF;
     update();
-    return 0x50 | (m_busy ? 2 : 0) | (m_mode ? 1 : 0);
+    return 0x50 | (busy() ? 2 : 0) | (m_mode ? 1 : 0);
 }
 
 
@@ -1721,23 +1788,23 @@ void VectorVgaDbuf::writeByte(int, uint8_t value)
     if (value & 0x80)                        // почтовый ящик блиттера: не сделан
         return;
     if (!(value & 1)) {
-        if (m_busy)
-            m_busyClocks += g_emulation->getCurClock() - m_busyFrom;
-        m_mode = m_busy = false;
+        if (m_busyFrom) {
+            m_busyClocks += g_emulation->getCurClock() - (m_busyFrom - 1);
+            m_busyFrom = 0;
+        }
+        m_mode = m_pendReady = false;
+        m_phase = 0;
         m_snapFull[0] = m_snapFull[1] = true;
         return;
     }
     if (!m_mode) {
         m_mode = true;
         m_snapFull[0] = m_snapFull[1] = true;
-        if (m_busy) { ++m_readyBusy; return; }
-        take();
+        ready();
         return;
     }
-    if (value & 2) {
-        if (m_busy) { ++m_readyBusy; return; }
-        take();
-    }
+    if (value & 2)
+        ready();
 }
 
 
@@ -1748,14 +1815,14 @@ void VectorVgaDbuf::render(uint8_t* idx)
         return;
     }
     update();
-    uint8_t scroll = m_mode ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
+    uint8_t scroll = (m_mode && m_shown) ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
     for (int y = 0; y < 256; y++) {
         int r = (scroll - y) & 0xFF;
         for (int c = 0; c < 32; c++) {
             uint8_t p[4];
             for (int k = 0; k < 4; k++) {
                 int a = k * 0x2000 + c * 256 + r;
-                p[k] = m_mode ? m_snap[m_par][a] : m_ram->readByte(0x8000 + a);
+                p[k] = (m_mode && m_shown) ? (m_exact ? m_half : m_snap)[m_par][a] : m_ram->readByte(0x8000 + a);
             }
             for (int b = 7; b >= 0; b--)
                 *idx++ = ((p[0] >> b) & 1) << 3 | ((p[1] >> b) & 1) << 2 | ((p[2] >> b) & 1) << 1 | ((p[3] >> b) & 1);
@@ -1775,7 +1842,7 @@ std::string VectorVgaDbuf::stat()
     update();
     char b[400];
     snprintf(b, sizeof b, "{\"present\":%d,\"mode\":%d,\"busy\":%d,\"ready\":%u,\"shown\":%u,\"readyBusy\":%u,\"violBytes\":%u,\"violFrames\":%u,\"lastRows\":%u,\"busyMs\":%.1f}",
-             m_present, m_mode, m_busy, m_ready, m_shown, m_readyBusy, m_violBytes, m_violFrames, m_lastRows,
+             m_present, m_mode, (int)busy(), m_ready, m_shown, m_readyBusy, m_violBytes, m_violFrames, m_lastRows,
              m_busyClocks * 1000.0 / g_emulation->getFrequency());
     return b;
 }

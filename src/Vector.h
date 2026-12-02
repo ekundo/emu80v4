@@ -475,7 +475,7 @@ class VectorModem : public AddressableDevice, public IActive
 // 0,11 мс + 16 мкс на строку памяти, менявшуюся с прошлого снимка той же чётности (первый -- весь экран, 4,2 мс),
 // показ -- с первого кадра VGA (hz, 60) после копии, до него «занято». Записи в видеопамять при «занято» считаются
 // (violBytes). Картинка VGA -- MCP vga_screen: в режиме показанный снимок, без режима -- видеопамять сейчас.
-class VectorVgaDbuf : public AddressableDevice
+class VectorVgaDbuf : public AddressableDevice, public IActive
 {
     public:
         VectorVgaDbuf();
@@ -484,6 +484,7 @@ class VectorVgaDbuf : public AddressableDevice
         void writeByte(int addr, uint8_t value) override;
         uint8_t readByte(int addr) override;
         void reset() override;
+        void operate() override;                 // проход снимка по строкам (точная модель: что попадает в кадр)
 
         // 256x256 индексов цвета (разряд 3 -- план 8000h); палитра -- renderer()->rawPalette()
         void render(uint8_t* idx);
@@ -499,10 +500,15 @@ class VectorVgaDbuf : public AddressableDevice
         VectorRenderer* m_renderer = nullptr;
         bool m_present = false;
         int m_hz = 60;
-        bool m_mode = false, m_busy = false;
-        uint64_t m_switchAt = 0, m_busyFrom = 0, m_busyClocks = 0;
-        int m_par = 0, m_pend = 0;
-        uint8_t m_snap[2][0x8000];
+        bool m_exact = false;                    // картинка как у платы: снимок по строкам (иначе -- в момент OUT)
+        bool m_mode = false, m_pendReady = false;
+        int m_phase = 0;                         // 0 -- нет снимка, 1 -- проход по строкам, 2 -- ждёт перехода VGA
+        int m_row = 0, m_q = 1;
+        uint64_t m_rowAt = 0, m_switchAt = 0, m_busyFrom = 0, m_busyClocks = 0;
+        int m_par = 0;
+        uint32_t m_curRows = 0;
+        uint8_t m_half[2][0x8000];               // половины платы (по строкам)
+        uint8_t m_snap[2][0x8000];               // снимок в момент OUT
         uint8_t m_snapScroll[2] = {0xFF, 0xFF};
         bool m_snapFull[2] = {true, true};
         uint32_t m_ready = 0, m_shown = 0, m_readyBusy = 0, m_violBytes = 0, m_violFrames = 0, m_lastRows = 0;
@@ -511,8 +517,11 @@ class VectorVgaDbuf : public AddressableDevice
         uint8_t m_layerMask[256 * 256] = {};
         bool m_layerOn = false;
 
+        bool busy() {return m_phase != 0 || m_pendReady;}
         void update();
-        void take();
+        void start(uint64_t t);
+        void ready();
+        bool copyRow(int y);
 };
 
 
