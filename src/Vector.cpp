@@ -1761,6 +1761,12 @@ void VectorVgaDbuf::render(uint8_t* idx)
                 *idx++ = ((p[0] >> b) & 1) << 3 | ((p[1] >> b) & 1) << 2 | ((p[2] >> b) & 1) << 1 | ((p[3] >> b) & 1);
         }
     }
+    if (m_layerOn) {                             // сведение со слоем блиттера
+        idx -= 256 * 256;
+        for (int i = 0; i < 256 * 256; i++)
+            if (m_layerMask[i])
+                idx[i] = m_layer[i] & 15;
+    }
 }
 
 

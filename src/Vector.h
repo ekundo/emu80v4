@@ -506,6 +506,10 @@ class VectorVgaDbuf : public AddressableDevice
         uint8_t m_snapScroll[2] = {0xFF, 0xFF};
         bool m_snapFull[2] = {true, true};
         uint32_t m_ready = 0, m_shown = 0, m_readyBusy = 0, m_violBytes = 0, m_violFrames = 0, m_lastRows = 0;
+        // второй холст (слой блиттера, ред. 2 спецификации): 256x256 по 4 разряда и маска, сводится при показе; пока пуст
+        uint8_t m_layer[256 * 256] = {};
+        uint8_t m_layerMask[256 * 256] = {};
+        bool m_layerOn = false;
 
         void update();
         void take();
