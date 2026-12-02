@@ -518,7 +518,7 @@ class VectorVgaDbuf : public AddressableDevice, public IActive
         // блиттер (VGA-DBUF-BLIT.md ред. 3, раздел 3): ядро ESP и модель ESP (combolite/blit_host.h); слой сводится
         // по строкам памяти: (процессор & ~маска) | блиттер. В режиме буфера слой снимается вместе с половиной
         bool m_layerOn = false;                  // разряд 2 последней записи OUT 3Fh (и ESP жива)
-        bool m_blitter = true;                   // ESP с блиттером есть (разряд g); blitter = no или EMU80_BLIT=0
+        bool m_blitter = false;                  // ESP с блиттером (разряд g): по умолчанию нет; vga.blitter = yes или EMU80_BLIT=1
         AddressableDevice* m_kd[2] = {nullptr, nullptr};   // квазидиски: страницы 0..3 и 4..7
         bool m_lsnapOn[2] = {false, false};
         uint8_t* m_lsnap[2] = {nullptr, nullptr};   // 256 строк x 160 байт

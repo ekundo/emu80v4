@@ -1643,11 +1643,16 @@ void VectorVgaDbuf::setupBlit()
     m_llive = new uint8_t[256 * BLIT_ROW_BYTES]();
     h->cpu_hz = g_emulation->getFrequency();
     AddressableDevice** kd = m_kd;
-    h->kd_rd = [kd](int p, uint16_t a) -> uint8_t {
+    AddressableDevice* ram = m_ram;
+    h->kd_rd = [kd, ram](int p, uint16_t a) -> uint8_t {
+        if (p == BLIT_PAGE_VRAM)             // кольцо в зеркале: основное ОЗУ 8000h..FFFFh
+            return ram->readByte(a);
         AddressableDevice* d = kd[(p >> 2) & 1];
         return d ? d->readByte((p & 3) * 0x10000 + a) : 0xFF;
     };
     h->kd_wr = [kd](int p, uint16_t a, uint8_t v) {
+        if (p == BLIT_PAGE_VRAM)
+            return;
         AddressableDevice* d = kd[(p >> 2) & 1];
         if (d) d->writeByte((p & 3) * 0x10000 + a, v);
     };
@@ -1744,8 +1749,8 @@ bool VectorVgaDbuf::setProperty(const std::string& propertyName, const EmuValues
     } else if (propertyName == "kd" || propertyName == "kd2") {   // квазидиски для ESP: страницы 0..3 / 4..7
         m_kd[propertyName == "kd2"] = static_cast<AddressableDevice*>(g_emulation->findObject(values[0].asString()));
         return true;
-    } else if (propertyName == "blitter") {   // no -- ESP без блиттера (разряд g = 0)
-        m_blitter = values[0].asString() != "no";
+    } else if (propertyName == "blitter") {   // yes -- ESP с блиттером (разряд g), по умолчанию нет
+        m_blitter = values[0].asString() == "yes";
         return true;
     }
     return false;
