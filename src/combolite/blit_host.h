@@ -18,12 +18,22 @@
 //     конца, выгрузка, «досчитала»). Снимок -- в конце этого шага: к счёту кольца добавляется 0..4 мс (при
 //     phase_us = 1000 -- 1..3 мс, в среднем 2) до его начала.
 //   - Выгрузка строк страницы (row_out) -- 70 мкс на строку (было 42), kd_call 0,65 мс и цена кольца -- прежние.
-// Шаги, которые эмулятор исполняет в drain() вперёд текущего такта, читают кольцо и ящик таким, каким оно было в
-// миг запроса: запись процессора в кольцо во время ожидания кадра в этот кадр не попадёт (на плате -- может).
+// Фаза (ред. 3.9): на плате выбирается при включении и дальше не меняется. phase_us = 1000 -- задержка 1..3 мс; при
+// phase_us = 0 обе задачи просыпаются в один тик, порядок не определён: blit_first = 0 -- такт раньше блиттера
+// (0..2 мс), 1 -- блиттер раньше такта (слово и запрос ждут следующего шага: 2..4 мс). notify = 1 -- задача
+// просыпается по уведомлению такта, забравшего слова или запрос (0..2 мс при любой фазе; на плате не решено).
+// Шаги, которые эмулятор исполняет в drain() вперёд текущего такта, читают кольцо таким, каким оно было в миг
+// запроса; на плате (ред. 3.9) кадр считается до указателя записи на начало шага, увидевшего запрос, 0..4 мс после
+// OUT 3Fh,7. Правило для программы: после OUT 3Fh,7 не писать в кольцо и его заголовок, пока «кадр готов» не снят.
+// Сторож правила: guard_write() -- запись процессора в кольцо (данные в квазидиске или в зеркале, заголовок) при
+// стоящем «кадр готов» со слоем -- нарушение (счётчик, первый адрес и PC). Поля курсора заголовка (7-9, 13) пишет
+// прерывание по правилам -- они считаются отдельно, справочно. Из нарушений отдельно: запись указателя записи
+// (guardWp) и записи до начала шага, увидевшего запрос (guardEarly, guardEarlyWp): на плате именно указатель,
+// записанный до этого мига, меняет состав кадра, а эмулятор такой кадр считает по указателю на миг OUT.
 //
-// Переключатели: esp_alive (разряд g; 0 -- ящик висит, слой не включается), take_us, step_us, phase_us, step_cmds
-// (или BLIT_STEP="step_us,phase_us,step_cmds,take_us"), wait_esp (ожидание ESP перед снимком в двойном буфере).
-// Цены ядра -- BLIT_COST (7 чисел в нс).
+// Переключатели: esp_alive (разряд g; 0 -- ящик висит, слой не включается), take_us, step_us, phase_us, step_cmds,
+// blit_first, notify (или BLIT_STEP="step_us,phase_us,step_cmds,take_us,blit_first,notify"), wait_esp (ожидание
+// ESP перед снимком в двойном буфере). Цены ядра -- BLIT_COST (7 чисел в нс).
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -40,6 +50,8 @@ struct BlitHost {
     int step_us = 2000;             // период задачи блиттера ESP
     int phase_us = 1000;            // шаг задачи -- на столько позже такта платы (0..step_us-1)
     int step_cmds = 64;             // команд за шаг без запроса кадра (и порция при запросе)
+    bool blit_first = false;        // при совпадении такта и шага шаг раньше такта: забранное ждёт следующего шага
+    bool notify = false;            // такт, забравший слова или запрос, будит задачу сразу
     bool wait_esp = true;           // OUT 3Fh,7: снимок -- после того, как ESP выполнит кольцо
     uint64_t cpu_hz = 3000000;      // такты машины (часы эмулятора)
 
@@ -77,6 +89,14 @@ struct BlitHost {
     uint64_t esp_busy_cycles = 0;   // сумма тактов ожидания ESP в «кадр готов»
     uint32_t n_wait = 0;            // «кадр готов» с ожиданием ESP
     uint64_t wait_max = 0;          // наибольшее ожидание (запрос -> «досчитала»), такты
+    // сторож правила «после OUT 3Fh,7 не писать в кольцо, пока кадр готов не снят»
+    uint64_t g_viol = 0, g_cursor = 0;
+    uint64_t g_wp = 0;              // из них -- указатель записи (байты 0-1 заголовка)
+    uint64_t g_early = 0, g_early_wp = 0;   // до начала шага, увидевшего запрос: на плате попадает в кадр
+    int g_wp_pc = -1;               // первая команда, писавшая указатель
+    uint64_t fr_s = 0;              // начало шага, увидевшего последний запрос кадра
+    int g_first_page = -1, g_first_pc = -1; uint16_t g_first_addr = 0;
+    int g_pcs[8]; int g_npc = 0;    // разные PC нарушений (до 8)
 
     static void * a_(void *, uint32_t n) { return malloc(n); }
     static void f_(void *, void * p, uint32_t) { free(p); }
@@ -109,10 +129,10 @@ struct BlitHost {
                 cfg.cost.zx0_byte = v[4]; cfg.cost.row_out = v[5]; cfg.cost.kd_call = v[6];
             }
         }
-        if ((e = getenv("BLIT_STEP"))) {        // «step_us,phase_us,step_cmds,take_us»
-            int v[4] = { step_us, phase_us, step_cmds, take_us };
-            sscanf(e, "%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3]);
-            step_us = v[0]; phase_us = v[1]; step_cmds = v[2]; take_us = v[3];
+        if ((e = getenv("BLIT_STEP"))) {        // «step_us,phase_us,step_cmds,take_us,blit_first,notify»
+            int v[6] = { step_us, phase_us, step_cmds, take_us, blit_first, notify };
+            sscanf(e, "%d,%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
+            step_us = v[0]; phase_us = v[1]; step_cmds = v[2]; take_us = v[3]; blit_first = v[4] != 0; notify = v[5] != 0;
         }
         ready_ = blit_init(&ctx, &io, &cfg) == 0;
         dirty = 0; mb_n = 0; espq.clear(); step_j = 0; esp_t = 0; fr_pend = false;
@@ -123,7 +143,25 @@ struct BlitHost {
     uint64_t per(int us) const { uint64_t P = cyc((uint64_t)us * 1000); return P ? P : 1; }
     uint64_t tick_after(uint64_t t) const { uint64_t P = per(take_us); return (t / P + 1) * P; }
     uint64_t nominal(uint64_t j) const { return j * per(step_us) + cyc((uint64_t)phase_us * 1000); }
-    uint64_t next_start() const { uint64_t n = nominal(step_j); return n > esp_t ? n : esp_t; }
+    // такт t виден шагу с началом s
+    bool seen(uint64_t t, uint64_t s) const { return notify ? t <= s : (blit_first ? t < s : t <= s); }
+    // уведомление: ближайший такт, забравший слова или запрос
+    uint64_t wake_at() const
+    {
+        if (!notify) return ~0ull;
+        uint64_t t = ~0ull;
+        if (mb_n && mbox_at < t) t = mbox_at;
+        if (fr_pend && fr_tick < t) t = fr_tick;
+        if (!espq.empty() && espq.front().tick < t) t = espq.front().tick;
+        if (t == ~0ull) return t;
+        return t > esp_t ? t : esp_t;
+    }
+    uint64_t next_start() const
+    {
+        uint64_t n = nominal(step_j); n = n > esp_t ? n : esp_t;
+        uint64_t w = wake_at();
+        return w < n ? w : n;
+    }
 
     // процессор писал в квазидиск (страница 0..7, адрес)
     void kd_write(int page, uint32_t addr) { dirty |= (uint16_t)(1u << ((page & 7) * 2 + ((addr >> 15) & 1))); }
@@ -149,8 +187,9 @@ struct BlitHost {
     {
         tick_mbox(s);
         bool work = false;
+        bool extra = s < nominal(step_j);   // шаг по уведомлению, вне расписания
         if (s > nominal(step_j)) ++n_late;
-        while (!espq.empty() && espq.front().tick <= s) {
+        while (!espq.empty() && seen(espq.front().tick, s)) {
             const Word & w = espq.front();
             blit_mbox(&ctx, w.v);
             uint64_t d = s - w.wr;
@@ -159,10 +198,10 @@ struct BlitHost {
             work = true;
         }
         flush_dirty();                      // kd_sync и без новых команд: кэш не копит старое
-        bool fr = fr_pend && fr_tick <= s;
+        bool fr = fr_pend && seen(fr_tick, s);
         uint64_t c0 = ctx.cost_ns;
         if (fr) {
-            fr_pend = false;
+            fr_pend = false; fr_s = s;
             uint64_t d = s - fr_req;
             fs_sum += d; if (d < fs_min) fs_min = d; if (d > fs_max) fs_max = d;
             uint32_t n = 0;
@@ -178,7 +217,7 @@ struct BlitHost {
         }
         if (work) ++n_steps;
         esp_t = s + cyc(ctx.cost_ns - c0);
-        ++step_j;
+        if (!extra) ++step_j;
         return esp_t;
     }
 
@@ -190,7 +229,7 @@ struct BlitHost {
         for (;;) {
             uint64_t s = next_start();
             if (s > now) return;
-            if (!ctx.active && espq.empty() && !fr_pend) {
+            if (!ctx.active && espq.empty() && !fr_pend && !(notify && mb_n)) {
                 // пустые шаги ничего не стоят: сразу к первому шагу после now
                 uint64_t P = per(step_us), ph = cyc((uint64_t)phase_us * 1000);
                 uint64_t j = now >= ph ? (now - ph) / P + 1 : 0;
@@ -244,6 +283,34 @@ struct BlitHost {
         return (mb_n ? 4 : 0) | (esp_alive ? 8 : 0);
     }
 
+    // сторож: процессор пишет в page:addr (страница квазидиска 0..7 или BLIT_PAGE_VRAM -- основное ОЗУ 8000h-FFFFh) при
+    // стоящем «кадр готов» со слоем (active)
+    void guard_write(int page, uint16_t a, int pc, bool active, uint64_t now)
+    {
+        if (!active || !ctx.active) return;
+        bool hdr = page == ctx.page && (uint16_t)(a - ctx.base) < BLIT_RING_HDR;
+        bool ring = hdr;
+        if (!ring) {
+            if (ctx.vn) ring = page == BLIT_PAGE_VRAM && a >= 0x8000 && (uint8_t)((a & 0xff) - ctx.vr0) < ctx.vn;
+            else ring = page == ctx.page && (uint16_t)(a - ctx.base) < BLIT_RING_SIZE;
+        }
+        if (!ring) return;
+        bool wp = false;
+        if (hdr) {
+            int o = (uint16_t)(a - ctx.base);
+            if ((o >= 7 && o <= 9) || o == 13) { ++g_cursor; return; }   // курсор -- прерывание, по правилам
+            wp = o < 2;
+        }
+        if (!g_viol) { g_first_page = page; g_first_addr = a; g_first_pc = pc; }
+        ++g_viol;
+        bool early = now < fr_s;
+        if (early) ++g_early;
+        if (wp) { if (!g_wp) g_wp_pc = pc; ++g_wp; if (early) ++g_early_wp; }
+        bool known = false;
+        for (int i = 0; i < g_npc; ++i) known |= g_pcs[i] == pc;
+        if (!known && g_npc < 8) g_pcs[g_npc++] = pc;
+    }
+
     // слой блиттера (показываемая страница, с курсором): 256 строк памяти x BLIT_ROW_BYTES байт
     void snapshot(uint8_t * dst)
     {
@@ -262,17 +329,24 @@ struct BlitHost {
     std::string stat_json() const
     {
         auto us = [this](uint64_t c) { return (unsigned long long)(c * 1000000ull / cpu_hz); };
-        char b[700];
+        char b[1300], g[420];
+        int n = snprintf(g, sizeof g, "\"guardViol\":%llu,\"guardFirst\":\"%d:%04x\",\"guardFirstPc\":\"%04x\",\"guardPcs\":[",
+                         (unsigned long long)g_viol, g_first_page, g_first_addr, g_first_pc & 0xffff);
+        for (int i = 0; i < g_npc; ++i) n += snprintf(g + n, sizeof g - n, "%s\"%04x\"", i ? "," : "", g_pcs[i] & 0xffff);
+        snprintf(g + n, sizeof g - n, "],\"guardCursor\":%llu,\"guardWp\":%llu,\"guardWpPc\":\"%04x\",\"guardEarly\":%llu,"
+                 "\"guardEarlyWp\":%llu,\"phase\":%d,\"blitFirst\":%d,\"notify\":%d",
+                 (unsigned long long)g_cursor, (unsigned long long)g_wp, g_wp_pc & 0xffff, (unsigned long long)g_early,
+                 (unsigned long long)g_early_wp, phase_us, (int)blit_first, (int)notify);
         snprintf(b, sizeof b, "{\"steps\":%llu,\"full64\":%llu,\"stepMax\":%u,\"frameCmdsMax\":%u,\"late\":%llu,"
                  "\"mbox\":%llu,\"mboxUsMin\":%llu,\"mboxUsMax\":%llu,\"mboxUsAvg\":%llu,\"mboxLost\":%u,"
                  "\"waits\":%u,\"frameStartUsMin\":%llu,\"frameStartUsMax\":%llu,\"frameStartUsAvg\":%llu,"
-                 "\"waitUsMax\":%llu,\"waitUsAvg\":%llu,\"cmds\":%u,\"errors\":%u,\"err\":%d,\"espMs\":%llu}",
+                 "\"waitUsMax\":%llu,\"waitUsAvg\":%llu,\"cmds\":%u,\"errors\":%u,\"err\":%d,\"espMs\":%llu,%s}",
                  (unsigned long long)n_steps, (unsigned long long)n_full, step_max, frame_cmds_max,
                  (unsigned long long)n_late, (unsigned long long)mb_n_given, mb_n_given ? us(mb_dmin) : 0ull,
                  us(mb_dmax), mb_n_given ? us(mb_dsum / mb_n_given) : 0ull, mbox_lost, n_wait,
                  n_wait ? us(fs_min) : 0ull, us(fs_max), n_wait ? us(fs_sum / n_wait) : 0ull, us(wait_max),
                  n_wait ? us(esp_busy_cycles / n_wait) : 0ull, ctx.st.cmds, ctx.st.errors, ctx.err,
-                 (unsigned long long)(ctx.cost_ns / 1000000ull));
+                 (unsigned long long)(ctx.cost_ns / 1000000ull), g);
         return b;
     }
 

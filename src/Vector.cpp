@@ -90,22 +90,24 @@ void VectorAddrSpace::writeByte(int addr, uint8_t value)
     if (m_stackDiskEnabled && m_cpu->checkForStackOperation()) {
         autoWrite2(addr & 0xFFFF, value, 3);
         m_ramDisk->writeByte(m_stackDiskPage * 0x10000 + addr, value);
-        if (vga) vga->kdWrite(m_stackDiskPage, addr);
+        if (vga) vga->kdWrite(m_stackDiskPage, addr, m_cpu->getPC());
     } else if (m_stackDiskEnabled2 && m_cpu->checkForStackOperation()) {
         autoWrite2(addr & 0xFFFF, value, 4);
         m_ramDisk2->writeByte(m_stackDiskPage2 * 0x10000 + addr, value);
-        if (vga) vga->kdWrite(4 + m_stackDiskPage2, addr);
+        if (vga) vga->kdWrite(4 + m_stackDiskPage2, addr, m_cpu->getPC());
     } else if (m_inRamPagesMask && (addr >= 0x8000) && m_inRamPagesMask & (1 << ((addr & 0x6000) >> 13))) {
         autoWrite2(addr & 0xFFFF, value, 1);
         m_ramDisk->writeByte(m_inRamDiskPage * 0x10000 + addr, value);
-        if (vga) vga->kdWrite(m_inRamDiskPage, addr);
+        if (vga) vga->kdWrite(m_inRamDiskPage, addr, m_cpu->getPC());
     } else if (m_inRamPagesMask2 && (addr >= 0x8000) && m_inRamPagesMask2 & (1 << ((addr & 0x6000) >> 13))) {
         autoWrite2(addr & 0xFFFF, value, 2);
         m_ramDisk2->writeByte(m_inRamDiskPage2 * 0x10000 + addr, value);
-        if (vga) vga->kdWrite(4 + m_inRamDiskPage2, addr);
+        if (vga) vga->kdWrite(4 + m_inRamDiskPage2, addr, m_cpu->getPC());
     } else {
         if (addr >= 0x8000 && m_crtRenderer)
             m_crtRenderer->vidMemWriteNotify();
+        if (vga && addr >= 0x8000)
+            vga->kdWrite(8, addr, m_cpu->getPC());   // видеоОЗУ (зеркало): сторож кольца
         g_autoAs = this;
         autoWrite2(addr & 0xFFFF, value, 0);   // стенд: запись именно в основное ОЗУ
         m_mainMemory->writeByte(addr, value);
@@ -1668,12 +1670,19 @@ void VectorVgaDbuf::setupBlit()
 }
 
 
-void VectorVgaDbuf::kdWrite(int page, int addr)
+// запись процессора в квазидиск (страница 0..7) или в видеоОЗУ (страница 8, BLIT_PAGE_VRAM): кэш картинок ESP и сторож
+// кольца (ред. 3.9: после OUT 3Fh,7 в кольцо и заголовок не писать, пока «кадр готов» не снят)
+void VectorVgaDbuf::kdWrite(int page, int addr, int pc)
 {
 #ifdef VECTOR_BLIT
-    if (m_blit) BH->kd_write(page, (uint32_t)addr);
+    if (!m_blit)
+        return;
+    if (page < 8)
+        BH->kd_write(page, (uint32_t)addr);
+    if (m_layerOn && busy())
+        BH->guard_write(page, (uint16_t)addr, pc, true, g_emulation->getCurClock());
 #else
-    (void)page; (void)addr;
+    (void)page; (void)addr; (void)pc;
 #endif
 }
 

@@ -497,7 +497,7 @@ class VectorVgaDbuf : public AddressableDevice, public IActive
         std::string stat();
         static VectorVgaDbuf* instance() {return s_inst;}
         bool present() {return m_present && m_ram;}
-        void kdWrite(int page, int addr);        // запись процессора в квазидиск: страница 0..7 ({КД, страница})
+        void kdWrite(int page, int addr, int pc = -1);   // запись процессора: квазидиск 0..7 ({КД, страница}), 8 -- видеоОЗУ
         std::string blitStat();
 
         static EmuObject* create(const EmuValuesList&) {return new VectorVgaDbuf();}
