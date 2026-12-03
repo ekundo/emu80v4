@@ -1,29 +1,46 @@
 #pragma once
 // Блиттер ComboLite rev5 в эмуляторе: ядро blit_core (то же, что пойдёт в ESP) + модель ESP и ПЛИС вокруг него.
-// Общий для v06x (vga_dbuf.h) и Emu80 (VectorVgaDbuf). Спецификация -- VGA-DBUF-BLIT.md ред. 3, разделы 1, 3.
+// Общий для v06x (vga_dbuf.h) и Emu80 (VectorVgaDbuf). Спецификация -- VGA-DBUF-BLIT.md ред. 3.8, разделы 1, 3, 4.
 //
-// Время ESP: ядро копит условное время команд (blit_cost); здесь оно идёт часами esp_t в тактах машины. ESP
-// берёт следующую команду, когда её часы не впереди машины; кольцо опрашивает раз в poll_us.
-// Почтовый ящик -- как hdl/db_port.v (b13e63e): очередь на два слова, третье до забора вытесняет самое старое;
-// ESP забирает очередь целиком раз в take_us (2 мс, такт ESP), пока очередь не пуста -- разряд m.
-// «Кадр готов» с ожиданием ESP (wait_esp, ред. 3.2): ESP выполняет кольцо до указателя записи на миг запроса,
-// включая команды после SHOW; в кадр идёт страница последнего SHOW. Конец ожидания -- esp_t после выполнения.
+// Время ESP (ред. 3.8, как fw/blit_esp.c ветки rev5-blt): ядро копит условное время команд (blit_cost), здесь оно
+// идёт часами ESP в тактах машины. Всё детерминировано: фазы считаются от тактов машины, не от реального времени.
+//   - Такт платы (board_tick_esp.c) -- раз в take_us (2 мс), в тактах k * take_us. Он забирает очередь ящика ПЛИС
+//     (hdl/db_port.v: два слова, третье до забора вытесняет самое старое; пока очередь не забрана -- разряд m) и
+//     замечает запрос кадра (журнал 53h, байт 0 разряд 1).
+//   - Задача блиттера -- шаг раз в step_us (2 мс), номинально в k * step_us + phase_us (vTaskDelayUntil: шаг, не
+//     успевший к сроку, начинается сразу после прошлого). Шаг: слова ящика, забранные тактом до начала шага, ->
+//     blit_mbox; карта блоков квазидиска (kd_sync); без запроса кадра -- blit_run(ctx, 64, 0): не больше step_cmds
+//     команд, остальное ждёт следующего шага, даже если по цене успели бы; с запросом -- кольцо до конца порциями по
+//     step_cmds. Пустое кольцо, таким образом, опрашивается раз в шаг (2 мс).
+//   - Задержка ящика от OUT 3Fh до blit_mbox: до такта (0..take_us] плюс phase_us. При phase_us = 1000 (по
+//     умолчанию) -- 1..3 мс, в среднем 2; на плате фаза задачи относительно такта любая -- 0..4 мс.
+//   - «Кадр готов» с ожиданием ESP (wait_esp): запрос замечает такт, исполняет следующий шаг задачи (кольцо до
+//     конца, выгрузка, «досчитала»). Снимок -- в конце этого шага: к счёту кольца добавляется 0..4 мс (при
+//     phase_us = 1000 -- 1..3 мс, в среднем 2) до его начала.
+//   - Выгрузка строк страницы (row_out) -- 70 мкс на строку (было 42), kd_call 0,65 мс и цена кольца -- прежние.
+// Шаги, которые эмулятор исполняет в drain() вперёд текущего такта, читают кольцо и ящик таким, каким оно было в
+// миг запроса: запись процессора в кольцо во время ожидания кадра в этот кадр не попадёт (на плате -- может).
 //
-// Переключатели: esp_alive (разряд g; 0 -- ящик висит, слой не включается), take_us (период забора ящика),
-// wait_esp (ожидание ESP перед снимком в двойном буфере -- [решить] спецификации).
+// Переключатели: esp_alive (разряд g; 0 -- ящик висит, слой не включается), take_us, step_us, phase_us, step_cmds
+// (или BLIT_STEP="step_us,phase_us,step_cmds,take_us"), wait_esp (ожидание ESP перед снимком в двойном буфере).
+// Цены ядра -- BLIT_COST (7 чисел в нс).
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <string>
+#include <deque>
 #include <functional>
 #include "blit_core.h"
 
 struct BlitHost {
     // ---- параметры
     bool esp_alive = true;          // разряд g: ESP с блиттером жива
-    int take_us = 2000;             // ESP забирает очередь ящика раз в столько мкс
+    int take_us = 2000;             // такт платы: забор ящика и запроса кадра
+    int step_us = 2000;             // период задачи блиттера ESP
+    int phase_us = 1000;            // шаг задачи -- на столько позже такта платы (0..step_us-1)
+    int step_cmds = 64;             // команд за шаг без запроса кадра (и порция при запросе)
     bool wait_esp = true;           // OUT 3Fh,7: снимок -- после того, как ESP выполнит кольцо
-    int poll_us = 250;              // ESP смотрит указатель записи раз в столько мкс, когда кольцо пусто
     uint64_t cpu_hz = 3000000;      // такты машины (часы эмулятора)
 
     // ---- квазидиск: страница 0..7 ({КД, страница}), адрес
@@ -33,15 +50,33 @@ struct BlitHost {
     blit_ctx ctx;
     bool ready_ = false;
     uint16_t dirty = 0;             // блоки {p, A15}, куда писал процессор, ещё не сообщённые ядру
-    int mb_n = 0;                   // слов в очереди ящика (0..2)
+    // очередь ящика в ПЛИС (до такта платы)
+    int mb_n = 0;                   // слов в очереди (0..2)
     uint8_t mb_old = 0, mb_new = 0; // раньше записанное и последнее
-    uint64_t mbox_at = 0;           // когда ESP заберёт очередь
+    uint64_t mb_wold = 0, mb_wnew = 0;   // когда записаны (для счёта задержки)
+    uint64_t mbox_at = 0;           // такт платы, который заберёт очередь
     uint32_t mbox_lost = 0;         // слов, вытесненных третьим до забора
-    uint64_t esp_t = 0;             // часы ESP, такты машины
-    uint64_t next_poll = 0;
+    // очередь ESP: слова, забранные тактом, до шага задачи
+    struct Word { uint64_t tick, wr; uint8_t v; };
+    std::deque<Word> espq;
+    // шаги задачи
+    uint64_t step_j = 0;            // номер следующего шага: номинально step_j * step + phase
+    uint64_t esp_t = 0;             // конец последнего шага (часы ESP), такты машины
+    // запрос кадра
+    bool fr_pend = false;
+    uint64_t fr_req = 0, fr_tick = 0;
+
+    // ---- счёт (такты машины, кроме команд)
+    uint64_t n_steps = 0;           // шагов с работой (кольцо активно, ящик или запрос)
+    uint64_t n_full = 0;            // шагов без запроса, упёршихся в step_cmds
+    uint32_t step_max = 0;          // наибольшее число команд в шаге без запроса
+    uint32_t frame_cmds_max = 0;    // наибольшее число команд в шаге с запросом
+    uint64_t n_late = 0;            // шагов, начатых позже номинала (прошлый не успел)
+    uint64_t mb_n_given = 0, mb_dmin = ~0ull, mb_dmax = 0, mb_dsum = 0;   // ящик: OUT -> blit_mbox
+    uint64_t fs_min = ~0ull, fs_max = 0, fs_sum = 0;                      // запрос кадра -> начало шага
     uint64_t esp_busy_cycles = 0;   // сумма тактов ожидания ESP в «кадр готов»
     uint32_t n_wait = 0;            // «кадр готов» с ожиданием ESP
-    uint64_t wait_max = 0;          // наибольшее ожидание, такты
+    uint64_t wait_max = 0;          // наибольшее ожидание (запрос -> «досчитала»), такты
 
     static void * a_(void *, uint32_t n) { return malloc(n); }
     static void f_(void *, void * p, uint32_t) { free(p); }
@@ -64,6 +99,8 @@ struct BlitHost {
         blit_io io = { this, a_, f_, r_, w_, s_ };
         blit_cfg cfg;
         memset(&cfg, 0, sizeof cfg);
+        blit_default_cost(&cfg.cost);
+        cfg.cost.row_out = 70000;           // ред. 3.8: строка страницы в PSRAM платы -- 70 мкс
         const char * e = getenv("BLIT_COST");   // «cmd,ring_byte,kd_byte,px,zx0_byte,row_out,kd_call», нс
         if (e) {
             unsigned v[7] = { 0 };
@@ -72,12 +109,21 @@ struct BlitHost {
                 cfg.cost.zx0_byte = v[4]; cfg.cost.row_out = v[5]; cfg.cost.kd_call = v[6];
             }
         }
+        if ((e = getenv("BLIT_STEP"))) {        // «step_us,phase_us,step_cmds,take_us»
+            int v[4] = { step_us, phase_us, step_cmds, take_us };
+            sscanf(e, "%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3]);
+            step_us = v[0]; phase_us = v[1]; step_cmds = v[2]; take_us = v[3];
+        }
         ready_ = blit_init(&ctx, &io, &cfg) == 0;
-        dirty = 0; mb_n = 0; esp_t = 0; next_poll = 0;
+        dirty = 0; mb_n = 0; espq.clear(); step_j = 0; esp_t = 0; fr_pend = false;
     }
     ~BlitHost() { if (ready_) blit_done(&ctx); }
 
     uint64_t cyc(uint64_t ns) const { return ns * cpu_hz / 1000000000ull; }
+    uint64_t per(int us) const { uint64_t P = cyc((uint64_t)us * 1000); return P ? P : 1; }
+    uint64_t tick_after(uint64_t t) const { uint64_t P = per(take_us); return (t / P + 1) * P; }
+    uint64_t nominal(uint64_t j) const { return j * per(step_us) + cyc((uint64_t)phase_us * 1000); }
+    uint64_t next_start() const { uint64_t n = nominal(step_j); return n > esp_t ? n : esp_t; }
 
     // процессор писал в квазидиск (страница 0..7, адрес)
     void kd_write(int page, uint32_t addr) { dirty |= (uint16_t)(1u << ((page & 7) * 2 + ((addr >> 15) & 1))); }
@@ -88,47 +134,92 @@ struct BlitHost {
             if (dirty & (1u << b)) { blit_kd_dirty(&ctx, b); dirty &= (uint16_t)~(1u << b); }
     }
 
-    // одна команда ядра от момента at; 0 -- кольцо пусто
-    bool one(uint64_t at)
+    // такт платы к моменту t забрал очередь ящика ПЛИС (разряд m снят)
+    void tick_mbox(uint64_t t)
     {
-        uint64_t c0 = ctx.cost_ns;
-        if (!blit_run(&ctx, 1, 0)) return false;
-        if (esp_t < at) esp_t = at;
-        esp_t += cyc(ctx.cost_ns - c0);
-        return true;
+        if (!mb_n || t < mbox_at) return;
+        if (mb_n == 2) espq.push_back({ mbox_at, mb_wold, mb_old });   // очередь целиком, старшее слово первым
+        espq.push_back({ mbox_at, mb_wnew, mb_new });
+        while (espq.size() > 16) espq.pop_front();                     // mbq прошивки -- 16 слов
+        mb_n = 0;
     }
 
-    // ESP живёт до момента now
+    // шаг задачи с началом s; вернёт его конец
+    uint64_t do_step(uint64_t s)
+    {
+        tick_mbox(s);
+        bool work = false;
+        if (s > nominal(step_j)) ++n_late;
+        while (!espq.empty() && espq.front().tick <= s) {
+            const Word & w = espq.front();
+            blit_mbox(&ctx, w.v);
+            uint64_t d = s - w.wr;
+            ++mb_n_given; mb_dsum += d; if (d < mb_dmin) mb_dmin = d; if (d > mb_dmax) mb_dmax = d;
+            espq.pop_front();
+            work = true;
+        }
+        flush_dirty();                      // kd_sync и без новых команд: кэш не копит старое
+        bool fr = fr_pend && fr_tick <= s;
+        uint64_t c0 = ctx.cost_ns;
+        if (fr) {
+            fr_pend = false;
+            uint64_t d = s - fr_req;
+            fs_sum += d; if (d < fs_min) fs_min = d; if (d > fs_max) fs_max = d;
+            uint32_t n = 0;
+            int guard = 2000;
+            while (!blit_idle(&ctx) && guard--) n += blit_run(&ctx, (uint32_t)step_cmds, 0);
+            if (n > frame_cmds_max) frame_cmds_max = n;
+            work = true;
+        } else if (ctx.active) {
+            uint32_t n = blit_run(&ctx, (uint32_t)step_cmds, 0);
+            if (n > step_max) step_max = n;
+            if (n >= (uint32_t)step_cmds) ++n_full;
+            work = true;
+        }
+        if (work) ++n_steps;
+        esp_t = s + cyc(ctx.cost_ns - c0);
+        ++step_j;
+        return esp_t;
+    }
+
+    // ESP живёт до момента now: все шаги с началом не позже now
     void advance(uint64_t now)
     {
         if (!ready_ || !esp_alive) return;
-        if (mb_n && now >= mbox_at) {
-            if (esp_t < mbox_at) esp_t = mbox_at;
-            while (esp_t <= mbox_at && one(esp_t)) {}  // ESP доделывает команды до забора ящика
-            flush_dirty();
-            if (mb_n == 2) blit_mbox(&ctx, mb_old);    // очередь целиком, старшее слово первым
-            blit_mbox(&ctx, mb_new);
-            mb_n = 0;
-            next_poll = 0;
+        tick_mbox(now);
+        for (;;) {
+            uint64_t s = next_start();
+            if (s > now) return;
+            if (!ctx.active && espq.empty() && !fr_pend) {
+                // пустые шаги ничего не стоят: сразу к первому шагу после now
+                uint64_t P = per(step_us), ph = cyc((uint64_t)phase_us * 1000);
+                uint64_t j = now >= ph ? (now - ph) / P + 1 : 0;
+                if (j > step_j) step_j = j;
+                return;
+            }
+            do_step(s);
         }
-        if (now < next_poll || esp_t > now) return;
-        while (esp_t <= now) {
-            if (!one(esp_t)) { esp_t = now; next_poll = now + cyc((uint64_t)poll_us * 1000); return; }
-        }
-        next_poll = esp_t;
     }
 
-    // «кадр готов» с ожиданием ESP: когда ESP выполнит кольцо до конца (такт машины)
+    // следующий миг, когда ESP что-то сделает (для планировщика Emu80); ~0 -- нечего
+    uint64_t next_event() const
+    {
+        if (!ready_ || !esp_alive) return ~0ull;
+        if (!ctx.active && espq.empty() && !mb_n && !fr_pend) return ~0ull;
+        uint64_t t = next_start();
+        if (mb_n && mbox_at < t) t = mbox_at;
+        return t;
+    }
+
+    // «кадр готов» с ожиданием ESP: когда ESP ответит «досчитала» (такт машины)
     uint64_t drain(uint64_t now)
     {
         advance(now);
         if (!ready_ || !esp_alive) return now;
-        if (mb_n) { uint64_t t = mbox_at; advance(t > now ? t : now); }
-        uint64_t t0 = esp_t > now ? esp_t : now;
-        esp_t = t0;
-        while (one(esp_t)) {}
-        next_poll = esp_t;
-        uint64_t w = esp_t > now ? esp_t - now : 0;
+        fr_pend = true; fr_req = now; fr_tick = tick_after(now);
+        uint64_t e = now;
+        while (fr_pend) e = do_step(next_start());
+        uint64_t w = e > now ? e - now : 0;
         esp_busy_cycles += w; ++n_wait;
         if (w > wait_max) wait_max = w;
         return now + w;
@@ -138,11 +229,10 @@ struct BlitHost {
     {
         advance(now);
         if (mb_n == 2) ++mbox_lost;
-        mb_old = mb_new; mb_new = v;
+        mb_old = mb_new; mb_wold = mb_wnew;
+        mb_new = v; mb_wnew = now;
         if (mb_n < 2) ++mb_n;
-        uint64_t P = cyc((uint64_t)take_us * 1000);
-        if (!P) P = 1;
-        mbox_at = (now / P + 1) * P;            // ближайший забор ESP (такт 2 мс)
+        mbox_at = tick_after(now);              // ближайший такт платы (2 мс)
         if (!esp_alive) mbox_at = ~0ull;        // никто не заберёт: m висит
     }
 
@@ -150,10 +240,11 @@ struct BlitHost {
     int in_bits(uint64_t now)
     {
         advance(now);
+        tick_mbox(now);
         return (mb_n ? 4 : 0) | (esp_alive ? 8 : 0);
     }
 
-    // слой блиттера (показываемая страница, с курсором): 256 строк памяти x 160 байт
+    // слой блиттера (показываемая страница, с курсором): 256 строк памяти x BLIT_ROW_BYTES байт
     void snapshot(uint8_t * dst)
     {
         if (!ready_) { memset(dst, 0, 256 * BLIT_ROW_BYTES); return; }
@@ -167,6 +258,24 @@ struct BlitHost {
         // сброс машины не трогает ни ESP, ни ящик (hdl/db_port.v): STOP после сброса программа шлёт сама
     }
 
+    // счётчики модели времени одной строкой JSON (времена в мкс)
+    std::string stat_json() const
+    {
+        auto us = [this](uint64_t c) { return (unsigned long long)(c * 1000000ull / cpu_hz); };
+        char b[700];
+        snprintf(b, sizeof b, "{\"steps\":%llu,\"full64\":%llu,\"stepMax\":%u,\"frameCmdsMax\":%u,\"late\":%llu,"
+                 "\"mbox\":%llu,\"mboxUsMin\":%llu,\"mboxUsMax\":%llu,\"mboxUsAvg\":%llu,\"mboxLost\":%u,"
+                 "\"waits\":%u,\"frameStartUsMin\":%llu,\"frameStartUsMax\":%llu,\"frameStartUsAvg\":%llu,"
+                 "\"waitUsMax\":%llu,\"waitUsAvg\":%llu,\"cmds\":%u,\"errors\":%u,\"err\":%d,\"espMs\":%llu}",
+                 (unsigned long long)n_steps, (unsigned long long)n_full, step_max, frame_cmds_max,
+                 (unsigned long long)n_late, (unsigned long long)mb_n_given, mb_n_given ? us(mb_dmin) : 0ull,
+                 us(mb_dmax), mb_n_given ? us(mb_dsum / mb_n_given) : 0ull, mbox_lost, n_wait,
+                 n_wait ? us(fs_min) : 0ull, us(fs_max), n_wait ? us(fs_sum / n_wait) : 0ull, us(wait_max),
+                 n_wait ? us(esp_busy_cycles / n_wait) : 0ull, ctx.st.cmds, ctx.st.errors, ctx.err,
+                 (unsigned long long)(ctx.cost_ns / 1000000ull));
+        return b;
+    }
+
     // свод (ред. 3.7): байт плана p колонки c строки памяти = (процессор & ~M) | P; кусок колонки -- {M01, P0, P1,
     // M23, P2, P3}: планы 8000h/A000h под M01, C000h/E000h под M23
     static inline uint8_t merge(uint8_t cpu, const uint8_t * lrow, int col, int plane)
@@ -174,5 +283,16 @@ struct BlitHost {
         const uint8_t * q = lrow + col * 6;
         static const int mo[4] = { 0, 0, 3, 3 }, po[4] = { 1, 2, 4, 5 };
         return (uint8_t)((cpu & (uint8_t)~q[mo[plane]]) | q[po[plane]]);
+    }
+
+    // горизонтальная прокрутка VGA (порт 3Bh, ред. 3.8): точка экрана x = точка памяти (x + n) mod 256; в кадре
+    // 512 точек -- (X + 2n) mod 512. Строка кадра row из w точек (256 или 512) сдвигается на месте
+    static inline void hscroll_row(uint8_t * row, int w, int n)
+    {
+        int s = (w == 512 ? 2 * n : n) % w;
+        if (!s) return;
+        uint8_t tmp[512];
+        for (int x = 0; x < w; ++x) tmp[x] = row[(x + s) % w];
+        memcpy(row, tmp, (size_t)w);
     }
 };

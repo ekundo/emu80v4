@@ -518,6 +518,11 @@ class VectorVgaDbuf : public AddressableDevice, public IActive
         uint8_t m_half[2][0x8000];               // половины платы (по строкам)
         uint8_t m_snap[2][0x8000];               // снимок в момент OUT
         uint8_t m_snapScroll[2] = {0xFF, 0xFF};
+        // горизонтальная прокрутка VGA (порт 3Bh, только запись, rev5 -- с блиттером; ред. 3.8): точка экрана x =
+        // точка памяти (x + n) mod 256, в 512 -- парами; в снимок -- вместе с вертикальной, у каждого снимка своя
+        int m_hscroll = 0;
+        uint8_t m_snapHs[2] = {0, 0};
+        uint32_t m_out3b = 0;
         bool m_snapFull[2] = {true, true};
         uint32_t m_ready = 0, m_shown = 0, m_readyBusy = 0, m_violBytes = 0, m_violFrames = 0, m_lastRows = 0;
         // блиттер (VGA-DBUF-BLIT.md ред. 3, раздел 3): ядро ESP и модель ESP (combolite/blit_host.h); слой сводится

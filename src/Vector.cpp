@@ -1691,8 +1691,7 @@ void VectorVgaDbuf::resched()
         BlitHost* h = BH;
         uint64_t now = g_emulation->getCurClock();
         uint64_t b = (uint64_t)-1;
-        if (h->mb_n) b = h->mbox_at;
-        if (h->ctx.active) { uint64_t t = h->esp_t > h->next_poll ? h->esp_t : h->next_poll; if (t < b) b = t; }
+        b = h->next_event();                 // такт платы с ящиком или шаг задачи ESP (раз в 2 мс)
         if (b != (uint64_t)-1 && b <= now) b = now + 1;
         if (b < next) next = b;
     }
@@ -1765,6 +1764,7 @@ void VectorVgaDbuf::reset()
     m_busyFrom = 0;
     m_snapFull[0] = m_snapFull[1] = true;
     m_layerOn = false;
+    m_hscroll = 0;                           // сброс машины -- прокрутка 0
 #ifdef VECTOR_BLIT
     if (m_blit) BH->reset_machine();
 #endif
@@ -1803,6 +1803,7 @@ void VectorVgaDbuf::start(uint64_t t)
         BH->snapshot(m_lsnap[m_q]);
 #endif
     m_snapScroll[m_q] = m_renderer ? m_renderer->lineOffset() : 0xFF;
+    m_snapHs[m_q] = (uint8_t)m_hscroll;
     for (int i = 0; i < 0x8000; i++)
         m_snap[m_q][i] = m_ram->readByte(0x8000 + i);
     m_phase = 1;
@@ -1905,11 +1906,17 @@ uint8_t VectorVgaDbuf::readByte(int)
 }
 
 
-void VectorVgaDbuf::writeByte(int, uint8_t value)
+void VectorVgaDbuf::writeByte(int addr, uint8_t value)
 {
     if (!m_present || !m_ram)
         return;
     setupBlit();
+    if (addr == 1) {                         // OUT 3Bh (writeRange ..., 1): горизонтальная прокрутка -- только rev5
+        ++m_out3b;
+        if (m_blitter && m_blit)
+            m_hscroll = value;
+        return;
+    }
     update();
     if (value & 0x80) {                      // почтовый ящик ESP
 #ifdef VECTOR_BLIT
@@ -1966,6 +1973,7 @@ void VectorVgaDbuf::renderAny(uint8_t* idx, bool w512)
     bool m512 = shownMode512();
     bool snap = m_mode && m_shown;
     uint8_t scroll = snap ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
+    int hs = snap ? m_snapHs[m_par] : m_hscroll;
     // слой блиттера: в режиме буфера -- снятый с половиной, без режима -- показываемая страница сейчас
     const uint8_t* lay = nullptr;
 #ifdef VECTOR_BLIT
@@ -1973,6 +1981,7 @@ void VectorVgaDbuf::renderAny(uint8_t* idx, bool w512)
     else if (m_layerOn && m_blit) { BH->advance(g_emulation->getCurClock()); BH->snapshot(m_llive); lay = m_llive; }
 #endif
     for (int y = 0; y < 256; y++) {
+        uint8_t* row0 = idx;
         int r = (scroll - y) & 0xFF;
         const uint8_t* lr = lay ? lay + r * 192 : nullptr;
         for (int c = 0; c < 32; c++) {
@@ -1999,6 +2008,13 @@ void VectorVgaDbuf::renderAny(uint8_t* idx, bool w512)
                 }
             }
         }
+        if (hs) {                            // горизонтальная прокрутка: точка экрана x = точка памяти x + n по кругу
+            const int w = w512 ? 512 : 256, sh = (w512 ? 2 * hs : hs) % w;
+            uint8_t tmp[512];
+            for (int x = 0; x < w; x++)
+                tmp[x] = row0[(x + sh) % w];
+            memcpy(row0, tmp, w);
+        }
     }
 }
 
@@ -2006,10 +2022,11 @@ void VectorVgaDbuf::renderAny(uint8_t* idx, bool w512)
 std::string VectorVgaDbuf::stat()
 {
     update();
-    char b[400];
-    snprintf(b, sizeof b, "{\"present\":%d,\"mode\":%d,\"busy\":%d,\"ready\":%u,\"shown\":%u,\"readyBusy\":%u,\"violBytes\":%u,\"violFrames\":%u,\"lastRows\":%u,\"busyMs\":%.1f}",
+    char b[500];
+    snprintf(b, sizeof b, "{\"present\":%d,\"mode\":%d,\"busy\":%d,\"ready\":%u,\"shown\":%u,\"readyBusy\":%u,\"violBytes\":%u,\"violFrames\":%u,\"lastRows\":%u,\"busyMs\":%.1f,\"hscroll\":%d,\"hscrollShown\":%d,\"out3b\":%u}",
              m_present, m_mode, (int)busy(), m_ready, m_shown, m_readyBusy, m_violBytes, m_violFrames, m_lastRows,
-             m_busyClocks * 1000.0 / g_emulation->getFrequency());
+             m_busyClocks * 1000.0 / g_emulation->getFrequency(), m_hscroll,
+             (m_mode && m_shown) ? (int)m_snapHs[m_par] : m_hscroll, m_out3b);
     return std::string(b) + blitStat();
 }
 
@@ -2027,7 +2044,7 @@ std::string VectorVgaDbuf::blitStat()
              (int)m_blitter, (int)m_layerOn, (int)c.active, c.st.cmds, c.st.shows, c.st.errors, c.err, c.st.cache_hit,
              c.st.cache_miss, c.mem_used, c.st.frame_ns_last / 1000, c.st.frame_ns_max / 1000, BH->n_wait,
              (unsigned long long)(BH->wait_max * 1000000ull / BH->cpu_hz));
-    return b;
+    return std::string(b) + "\n" + BH->stat_json();   // модель времени ESP (ред. 3.8)
 #else
     return "";
 #endif
