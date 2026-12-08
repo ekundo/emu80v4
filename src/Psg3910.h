@@ -93,6 +93,8 @@ class Psg3910SoundSource : public SoundSource
         StereoSample getSample() override;
 
         void attachPsg(Psg3910* psg) {m_psg = psg;}
+        // громкость канала A, B, C на смесителе платы ComboLite (0..1)
+        void setChannelGain(int ch, double gain) {if (ch >= 0 && ch < 3) m_chGain[ch] = gain;}
 
         static EmuObject* create(const EmuValuesList&) {return new Psg3910SoundSource();}
 
@@ -101,6 +103,7 @@ class Psg3910SoundSource : public SoundSource
 
     private:
         bool m_stereo = true;
+        double m_chGain[3] = {1.0, 1.0, 1.0};
 };
 
 

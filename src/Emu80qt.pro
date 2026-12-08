@@ -286,6 +286,9 @@ SOURCES += \
         combolite/fetch_curl.c \
         combolite/inflate.c \
         combolite/modem.c \
+        combolite/setup_blobs.c \
+        combolite/setup_img.c \
+        combolite/setuphost.c \
         combolite/vchan.c \
         combolite/vchan_sim.c
 HEADERS += \
@@ -296,6 +299,8 @@ HEADERS += \
         combolite/inflate.h \
         combolite/modem.h \
         combolite/netcompat.h \
+        combolite/setup_img.h \
+        combolite/setuphost.h \
         combolite/vchan.h
 
 # Проигрыватель PCM платы ComboLite rev5 (VectorPcm): код ESP платы, копией в combolite/, и

@@ -28,6 +28,7 @@
 #include "../KbdLayout.h"
 #include "../KbdTapper.h"
 #include "../MouseDevice.h"
+#include "../Vector.h"
 
 #include "McpServer.h"
 #include "McpMarshal.h"
@@ -1438,7 +1439,7 @@ namespace
     // ================================================================
     // Tool: emu_reset
     // ================================================================
-    json Tool_EmuReset(const json& /*args*/)
+    json Tool_EmuReset(const json& args)
     {
         json        result;
         std::string err;
@@ -1450,7 +1451,20 @@ namespace
             Cpu8080Compatible* cpu = dynamic_cast<Cpu8080Compatible*>(p->getCpu());
             if (!cpu) { err = "CPU is not available"; return; }
 
+            const bool vvod = args.value("vvod", false);
+            if (vvod)
+                p->getKeyboard()->disableKeysReset();      // зажатая АР2 доживёт до загрузчика, как при F11
             p->reset();
+            if (vvod)
+                p->getKeyboard()->enableKeysReset();
+            // ВВОД с клавиатуры (F11): ПЗУ, а при настройке ComboLite boot = «и после ВВОД» -- подставной загрузчик
+            if (vvod) {
+                if (VectorAddrSpace* as = dynamic_cast<VectorAddrSpace*>(cpu->getAddrSpace())) {
+                    as->enableRom();
+                    if (VectorModem* modem = VectorModem::instance())
+                        result["loader"] = modem->boardVvod(false);
+                }
+            }
             result["reset"]   = true;
             result["breaked"] = g_emulation->isDebuggerActive();
             result["pc"]      = Hex(cpu->getPC());
@@ -2187,8 +2201,10 @@ namespace
         tools.push_back({
             "emu_reset",
             "Reset the emulated machine (cold reset). Returns post-reset state "
-            "and the PC at the reset vector.",
-            json{ { "type", "object" }, { "properties", json::object() } },
+            "and the PC at the reset vector. 'vvod': true -- as the BLK+VVOD key (F11) "
+            "on the Vector-06C: ROM boot, or the ComboLite substitute loader if the board "
+            "setting says so (hold key AR2 = 'esc' first to enter the board setup).",
+            json{ { "type", "object" }, { "properties", { { "vvod", { { "type", "boolean" }, { "description", "like F11: BLK+VVOD (default false)" } } } } } },
             &Tool_EmuReset
         });
 

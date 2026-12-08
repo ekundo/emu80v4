@@ -253,6 +253,9 @@ StereoSample Psg3910SoundSource::getSample()
     uint16_t outputs[3];
 
     m_psg->getOutputs(outputs);
+    for (int i = 0; i < 3; i++)
+        if (m_chGain[i] != 1.0)
+            outputs[i] = uint16_t(outputs[i] * m_chGain[i]);
 
     // max amp = 3
     if (m_stereo) {

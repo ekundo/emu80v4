@@ -188,6 +188,10 @@ class VectorAddrSpace : public AddressableDevice
         void attachCrtRenderer(VectorRenderer* crtRenderer) {m_crtRenderer = crtRenderer;};
         void enableRom() {m_romEnabled = true;}
         void disableRom() {m_romEnabled = false;}
+        // ComboLite: окно подставного загрузчика (fakerom.v): 32 КБ на 0000-7FFF, только чтение, записи идут в ОЗУ
+        void setLoaderWindow(const uint8_t* win) {m_win = win;}
+        void openLoaderWindow(bool on) {m_winOn = on && m_win;}
+        bool loaderWindowOpen() const {return m_winOn;}
         void ramDiskControl(int diskNum, int inRamPagesMask, bool stackEnabled, int inRamPage, int stackPage);
         void eramControl(int eramSegment, int eramPageStartAddr, int eramPageEndAddr);
 
@@ -202,6 +206,8 @@ class VectorAddrSpace : public AddressableDevice
         VectorRenderer* m_crtRenderer = nullptr;
 
         bool m_romEnabled = true;
+        const uint8_t* m_win = nullptr;
+        bool m_winOn = false;
 
         int m_inRamPagesMask = 0;
         bool m_stackDiskEnabled = false;
@@ -439,6 +445,8 @@ class VectorRamDiskSelector : public AddressableDevice
 // идёт в интернет. Вместо ПЛИС и SPI -- модель канала из vchan_sim.c. ESP опрашивается раз в
 // миллисекунду времени «Вектора» и при обращении к порту. Регистр квазидиска (порт 10h) и палитру
 // модем отдаёт по запросу DIAG: TERM.COM, IRC.COM и GOPHER.COM возвращают их ОС на выходе.
+class VectorPcm;
+
 class VectorModem : public AddressableDevice, public IActive
 {
     public:
@@ -451,13 +459,32 @@ class VectorModem : public AddressableDevice, public IActive
 
         void operate() override;
 
+        // Плата rev5 (setuphost.h): сброс машины по просьбе платы и решение «ВВОД -- в подставной загрузчик?»
+        void boardReset(int how);
+        bool boardVvod(bool power);
+        void kvazDump(uint8_t* dst);                // квазидиск 1 -> dst (256 КБ)
+        void kvazFill(const uint8_t* src);
+        static VectorModem* instance();
+
         static EmuObject* create(const EmuValuesList&) {return new VectorModem();}
 
     private:
         VectorRenderer* m_renderer = nullptr;
         VectorRamDiskSelector* m_ramDiskSelector = nullptr;
+        VectorAddrSpace* m_addrSpace = nullptr;
+        AddressableDevice* m_kvaz = nullptr;        // квазидиск 1 (его целиком заменяет образ настройки)
+        SoundSource* m_mixPit = nullptr;
+        SoundSource* m_mixPc0 = nullptr;
+        SoundSource* m_mixCovox = nullptr;
+        SoundSource* m_mixAy = nullptr;             // Psg3910SoundSource
+        VectorPcm* m_mixPcm = nullptr;
+        std::string m_sdDir, m_settingsFile, m_boot;
+        bool m_setupInit = false;
+        unsigned m_mixSeen = ~0u;
 
         void poll();
+        void setupInit();
+        void applyMix();
 };
 
 
@@ -483,6 +510,7 @@ class VectorPcm : public AddressableDevice, public IActive
         void operate() override;
 
         AddressableDevice* ram() {return m_ram;}
+        void setMixLevels(double l, double r);    // громкость PCM левого и правого на смесителе платы
 
         static EmuObject* create(const EmuValuesList&) {return new VectorPcm();}
 
@@ -503,9 +531,11 @@ class VectorPcmSoundSource : public SoundSource
         int calcValue() override {return 0;}
         StereoSample getSample() override;
         void setValue(int l, int r);
+        void setLevels(double l, double r) {m_gainL = l; m_gainR = r;}
 
     private:
         int m_l = 0, m_r = 0;
+        double m_gainL = 1.0, m_gainR = 1.0;
         int64_t m_sumL = 0, m_sumR = 0;
         uint64_t m_initClock = 0, m_prevClock = 0;
         void updateStats();

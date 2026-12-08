@@ -197,6 +197,10 @@ void SoundSource::updateAmpFactor()
 StereoSample SoundSource::getOutput()
 {
     StereoSample s = getSample();
+    if (m_mixGain != 1.0) {
+        s.left = int(s.left * m_mixGain);
+        s.right = int(s.right * m_mixGain);
+    }
     if (!m_dcBlock)
         return s;
     if (!m_dcPrimed) {

@@ -35,6 +35,11 @@
 #include "PrnWriter.h"
 #include "AtaDrive.h"
 #include "EmuAuto.h"
+#include "Psg3910.h"
+#include "Pal.h"
+#ifdef VECTOR_MODEM
+#include "combolite/setuphost.h"
+#endif
 
 using namespace std;
 
@@ -54,6 +59,10 @@ int autoPeekBank(uint16_t addr, int bank)
 
 void VectorAddrSpace::reset() {
     m_romEnabled = true;
+    m_winOn = false;
+#ifdef VECTOR_MODEM
+    bh_window_closed();
+#endif
     m_inRamPagesMask = 0;
     m_stackDiskEnabled = false;
     m_inRamDiskPage = 0;
@@ -137,6 +146,8 @@ uint8_t VectorAddrSpace::readByte(int addr)
             return m_ramDisk->readByte(m_eramSegment * 0x40000 + m_stackDiskPage * 0x10000 + addr);
         if (m_inRamPagesMask & 2 && addr >= m_eramPageStartAddr && addr <= m_eramPageEndAddr)
             return m_ramDisk->readByte(m_eramSegment * 0x40000 + m_inRamDiskPage * 0x10000 + addr);
+        if (m_winOn && addr < 0x8000)
+            return m_win[addr];
         if (m_romEnabled && addr < m_rom->getSize())
             return m_rom->readByte(addr); // add rom check
         else
@@ -152,6 +163,8 @@ uint8_t VectorAddrSpace::readByte(int addr)
         return m_ramDisk->readByte(m_inRamDiskPage * 0x10000 + addr);
     if (m_inRamPagesMask2 && (addr >= 0x8000) && m_inRamPagesMask2 & (1 << ((addr & 0x6000) >> 13)))
         return m_ramDisk2->readByte(m_inRamDiskPage2 * 0x10000 + addr);
+    if (m_winOn && addr < 0x8000)
+        return m_win[addr];
     if (m_romEnabled && addr < m_rom->getSize())
         return m_rom->readByte(addr); // add rom check
     else
@@ -824,6 +837,9 @@ bool VectorFileLoader::loadFile(const std::string& fileName, bool run)
 // Port 01
 void VectorPpi8255Circuit::setPortC(uint8_t value)
 {
+#ifdef VECTOR_MODEM
+    bh_pc3((value >> 3) & 1);       // конец загрузки подставного загрузчика: мигание РУС/ЛАТ (fakerom.v)
+#endif
     m_tapeSoundSource->setValue(value & 1);
     m_platform->getCore()->tapeOut(value & 1);
 }
@@ -1141,6 +1157,9 @@ bool VectorKbdLayout::processSpecialKeys(PalKeyCode keyCode, bool pressed)
         m_platform->getKeyboard()->enableKeysReset();
         static_cast<VectorAddrSpace*>(m_platform->getCpu()->getAddrSpace())->enableRom();
         //static_cast<Cpu8080Compatible*>(m_platform->getCpu())->setPC(0);
+        // ComboLite: при настройке boot = «и после ВВОД» вместо ПЗУ -- подставной загрузчик
+        if (VectorModem* modem = VectorModem::instance())
+            modem->boardVvod(false);
         return true;
     } else if (keyCode == PK_F12) {
         m_platform->getKeyboard()->disableKeysReset();
@@ -1377,8 +1396,17 @@ static uint8_t modemKvaz()
 #endif
 
 
+static VectorModem* s_modemInstance = nullptr;
+
+VectorModem* VectorModem::instance()
+{
+    return s_modemInstance;
+}
+
+
 VectorModem::VectorModem()
 {
+    s_modemInstance = this;
 #ifdef VECTOR_MODEM
     sim_palette = modemPalette;
     sim_kvaz = modemKvaz;
@@ -1404,8 +1432,159 @@ bool VectorModem::setProperty(const std::string& propertyName, const EmuValuesLi
         s_modemRamDisk = m_ramDiskSelector;
 #endif
         return true;
+    } else if (propertyName == "addrSpace") {
+        m_addrSpace = static_cast<VectorAddrSpace*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "kvaz") {
+        m_kvaz = static_cast<AddressableDevice*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "mixAy") {
+        m_mixAy = static_cast<SoundSource*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "mixPit") {
+        m_mixPit = static_cast<SoundSource*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "mixPc0") {
+        m_mixPc0 = static_cast<SoundSource*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "mixCovox") {
+        m_mixCovox = static_cast<SoundSource*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "mixPcm") {
+        m_mixPcm = static_cast<VectorPcm*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "sdDir") {          // «карта» платы: *.edd и fdd/*.fdd для списков образов настройки
+        m_sdDir = values[0].asString();
+        return true;
+    } else if (propertyName == "settingsFile") {   // настройки платы (по умолчанию vector/combolite.settings у программы)
+        m_settingsFile = values[0].asString();
+        return true;
+    } else if (propertyName == "boot") {           // rom|power|vvod: поверх файла настроек, в него не пишется
+        m_boot = values[0].asString();
+        return true;
     }
     return false;
+}
+
+
+// ПЛАТА rev5: подставной загрузчик, настройка с «Вектора», настройки платы между запусками
+// (combolite/setuphost.h). Квазидиск 1 -- память ramDiskMem, окно загрузчика -- VectorAddrSpace.
+void VectorModem::kvazDump(uint8_t* dst)
+{
+    if (!m_kvaz)
+        return;
+    for (int i = 0; i < 0x40000; i++)
+        dst[i] = m_kvaz->readByte(i);
+}
+
+
+void VectorModem::kvazFill(const uint8_t* src)
+{
+    if (!m_kvaz)
+        return;
+    for (int i = 0; i < 0x40000; i++)
+        m_kvaz->writeByte(i, src[i]);
+}
+
+
+void VectorModem::boardReset(int how)
+{
+#ifdef VECTOR_MODEM
+    if (!m_addrSpace)
+        return;
+    Keyboard* kbd = m_platform->getKeyboard();
+    kbd->disableKeysReset();
+    m_platform->reset();
+    kbd->enableKeysReset();
+    if (how == BH_RST_ROM) {
+        m_addrSpace->enableRom();
+    } else if (how == BH_RST_LOADER) {
+        m_addrSpace->disableRom();
+        m_addrSpace->setLoaderWindow(bh_window());
+        m_addrSpace->openLoaderWindow(true);
+        bh_loader_started();
+    } else {
+        m_addrSpace->disableRom();
+    }
+    bh_mix_reset();
+#else
+    (void)how;
+#endif
+}
+
+
+// ВВОД с клавиатуры (power = false) или включение: при настройке boot = подставной загрузчик
+// машина идёт в него, а не в ПЗУ. Вызывать после сброса с включённым ПЗУ.
+bool VectorModem::boardVvod(bool power)
+{
+#ifdef VECTOR_MODEM
+    if (!m_setupInit || !m_addrSpace || !bh_vvod_loader(power ? 1 : 0))
+        return false;
+    m_addrSpace->disableRom();
+    m_addrSpace->setLoaderWindow(bh_window());
+    m_addrSpace->openLoaderWindow(true);
+    bh_loader_started();
+    return true;
+#else
+    (void)power;
+    return false;
+#endif
+}
+
+
+void VectorModem::setupInit()
+{
+    m_setupInit = true;
+#ifdef VECTOR_MODEM
+    if (!m_addrSpace || !m_kvaz)
+        return;                     // без квазидиска плата rev5 не ставится: настройке негде жить
+    static bh_host_t host;
+    host.kd_dump = [](uint8_t* dst) { if (VectorModem* m = VectorModem::instance()) m->kvazDump(dst); };
+    host.kd_fill = [](const uint8_t* src) { if (VectorModem* m = VectorModem::instance()) m->kvazFill(src); };
+    host.kd_reload = nullptr;       // образы .edd Emu80 грузит сам по запросу хозяина
+    host.reset = [](int how) { if (VectorModem* m = VectorModem::instance()) m->boardReset(how); };
+
+    string settings = m_settingsFile;
+    if (const char* e = getenv("COMBOLITE_SETTINGS"))
+        settings = e;
+    else if (settings.empty())
+        settings = palGetBasePath() + "vector/combolite.settings";
+    string sd = m_sdDir;
+    if (const char* e = getenv("COMBOLITE_SD"))
+        sd = e;
+    string boot = m_boot;
+    if (const char* e = getenv("COMBOLITE_BOOT"))
+        boot = e;
+    int bootNum = boot == "rom" ? 0 : boot == "power" ? 1 : boot == "vvod" ? 2 : -1;
+    bh_init(&host, settings.c_str(), sd.empty() ? nullptr : sd.c_str(), bootNum);
+    // включение: при настройке boot = подставной загрузчик машина стартует с него
+    if (bh_vvod_loader(1))
+        boardReset(BH_RST_LOADER);
+#endif
+}
+
+
+// Громкость источников смесителя платы (порт 3Dh и SETUP.COM): 15 -- полная, ступень 3 дБ.
+void VectorModem::applyMix()
+{
+#ifdef VECTOR_MODEM
+    if (!m_setupInit || bh_mix_serial() == m_mixSeen)
+        return;
+    m_mixSeen = bh_mix_serial();
+    if (m_mixAy) {
+        Psg3910SoundSource* ay = static_cast<Psg3910SoundSource*>(m_mixAy);
+        for (int ch = 0; ch < 3; ch++)
+            ay->setChannelGain(ch, bh_mix_gain(ch));
+    }
+    if (m_mixPit)
+        m_mixPit->setMixGain(bh_mix_gain(3));
+    if (m_mixPc0)
+        m_mixPc0->setMixGain(bh_mix_gain(4));
+    if (m_mixPcm)
+        m_mixPcm->setMixLevels(bh_mix_gain(5), bh_mix_gain(6));
+    if (m_mixCovox)
+        m_mixCovox->setMixGain(bh_mix_gain(7));
+#endif
 }
 
 
@@ -1415,6 +1594,12 @@ void VectorModem::poll()
 #ifdef VECTOR_MODEM
     uint64_t ticksPerMs = g_emulation->getFrequency() / 1000;
     sim_esp(unsigned(g_emulation->getCurClock() / (ticksPerMs ? ticksPerMs : 1)));
+    // раз в 20 мс времени «Вектора»: просьбы платы о сбросе, сохранение настроек, громкость
+    static unsigned n = 0;
+    if (m_setupInit && ++n % 40 == 0) {
+        bh_frame();
+        applyMix();
+    }
 #endif
 }
 
@@ -1422,6 +1607,8 @@ void VectorModem::poll()
 // Как на плате: ESP смотрит в канал раз в полмиллисекунды.
 void VectorModem::operate()
 {
+    if (!m_setupInit)
+        setupInit();
     poll();
     m_curClock += g_emulation->getFrequency() / 2000;
 }
@@ -1546,8 +1733,14 @@ void VectorPcm::operate()
 }
 
 
-uint8_t VectorPcm::readByte(int)
+uint8_t VectorPcm::readByte(int addr)
 {
+#ifdef VECTOR_MODEM
+    if (addr == 1)                          // порт 3Dh: громкость источников смесителя платы
+        return uint8_t(bh_mix_in());
+#else
+    (void)addr;
+#endif
 #ifdef VECTOR_PCM
     if (!m_started)
         start();
@@ -1558,8 +1751,16 @@ uint8_t VectorPcm::readByte(int)
 }
 
 
-void VectorPcm::writeByte(int, uint8_t value)
+void VectorPcm::writeByte(int addr, uint8_t value)
 {
+#ifdef VECTOR_MODEM
+    if (addr == 1) {
+        bh_mix_out(value);
+        return;
+    }
+#else
+    (void)addr;
+#endif
 #ifdef VECTOR_PCM
     if (!m_started)
         start();
@@ -1567,6 +1768,12 @@ void VectorPcm::writeByte(int, uint8_t value)
 #else
     (void)value;
 #endif
+}
+
+
+void VectorPcm::setMixLevels(double l, double r)
+{
+    m_snd->setLevels(l, r);
 }
 
 
@@ -1596,8 +1803,8 @@ StereoSample VectorPcmSoundSource::getSample()
     uint64_t ticks = g_emulation->getCurClock() - m_initClock;
     if (ticks) {
         // полная шкала PCM (+-32767) -- полная шкала источника (MAX_SND_AMP)
-        res.left = int(m_sumL * MAX_SND_AMP / 32768 / int64_t(ticks)) * m_ampFactor / 100;
-        res.right = int(m_sumR * MAX_SND_AMP / 32768 / int64_t(ticks)) * m_ampFactor / 100;
+        res.left = int(int(m_sumL * MAX_SND_AMP / 32768 / int64_t(ticks)) * m_ampFactor / 100 * m_gainL);
+        res.right = int(int(m_sumR * MAX_SND_AMP / 32768 / int64_t(ticks)) * m_ampFactor / 100 * m_gainR);
     }
     m_sumL = m_sumR = 0;
     m_initClock = g_emulation->getCurClock();

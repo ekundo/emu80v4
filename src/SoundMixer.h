@@ -51,6 +51,8 @@ class SoundSource : public EmuObject
         std::string getPropertyStringValue(const std::string& propertyName) override;
 
         void setVolume(int volume); // set sound volume in %
+        // громкость источника на смесителе платы ComboLite (порт 3Dh, SETUP.COM), 0..1; на звук не влияет, пока не задана
+        void setMixGain(double gain) {m_mixGain = gain;}
         void setNegative(bool negative);
         void setMuted(bool muted);
 
@@ -65,6 +67,7 @@ class SoundSource : public EmuObject
         int m_volume = 100;
 
     private:
+        double m_mixGain = 1.0;
         bool m_muted = false;
         bool m_negative = false;
         bool m_dcBlock = false;
