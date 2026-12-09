@@ -323,7 +323,7 @@ HEADERS += \
 # Блиттер платы ComboLite rev5 (VectorVgaDbuf): ядро ESP blit_core.c (то же, что в прошивке) и модель ESP blit_host.h
 DEFINES += VECTOR_BLIT
 SOURCES += combolite/blit_core.c
-HEADERS += combolite/blit_core.h combolite/blit_host.h
+HEADERS += combolite/blit_core.h combolite/blit_font.h combolite/blit_host.h
 
 BUILDDIR = build
 OBJECTS_DIR = $${BUILDDIR}/obj
