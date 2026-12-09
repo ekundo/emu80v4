@@ -94,21 +94,29 @@ void VectorAddrSpace::writeByte(int addr, uint8_t value)
     }
 
     // Barkar
+    // блиттер ComboLite: записи процессора в квазидиск сбрасывают кэш картинок ESP по блокам 32 КБ
+    VectorVgaDbuf* vga = VectorVgaDbuf::instance();
     if (m_stackDiskEnabled && m_cpu->checkForStackOperation()) {
         autoWrite2(addr & 0xFFFF, value, 3);
         m_ramDisk->writeByte(m_stackDiskPage * 0x10000 + addr, value);
+        if (vga) vga->kdWrite(m_stackDiskPage, addr, m_cpu->getPC());
     } else if (m_stackDiskEnabled2 && m_cpu->checkForStackOperation()) {
         autoWrite2(addr & 0xFFFF, value, 4);
         m_ramDisk2->writeByte(m_stackDiskPage2 * 0x10000 + addr, value);
+        if (vga) vga->kdWrite(4 + m_stackDiskPage2, addr, m_cpu->getPC());
     } else if (m_inRamPagesMask && (addr >= 0x8000) && m_inRamPagesMask & (1 << ((addr & 0x6000) >> 13))) {
         autoWrite2(addr & 0xFFFF, value, 1);
         m_ramDisk->writeByte(m_inRamDiskPage * 0x10000 + addr, value);
+        if (vga) vga->kdWrite(m_inRamDiskPage, addr, m_cpu->getPC());
     } else if (m_inRamPagesMask2 && (addr >= 0x8000) && m_inRamPagesMask2 & (1 << ((addr & 0x6000) >> 13))) {
         autoWrite2(addr & 0xFFFF, value, 2);
         m_ramDisk2->writeByte(m_inRamDiskPage2 * 0x10000 + addr, value);
+        if (vga) vga->kdWrite(4 + m_inRamDiskPage2, addr, m_cpu->getPC());
     } else {
         if (addr >= 0x8000 && m_crtRenderer)
             m_crtRenderer->vidMemWriteNotify();
+        if (vga && addr >= 0x8000)
+            vga->kdWrite(8, addr, m_cpu->getPC());   // видеоОЗУ (зеркало): сторож кольца
         g_autoAs = this;
         autoWrite2(addr & 0xFFFF, value, 0);   // стенд: запись именно в основное ОЗУ
         m_mainMemory->writeByte(addr, value);
@@ -557,6 +565,19 @@ void VectorRenderer::renderFrame()
             memcpy(m_pixelData + i, ptr, 512 * sizeof(uint32_t));
             ptr += 626;
         }
+    }
+
+    // плата ComboLite rev5 с двойным буфером VGA: основное окно показывает её кадр VGA, 512 точек в строке (режим 512
+    // «Вектора» -- по точкам, в режиме 256 точка VGA -- две)
+    VectorVgaDbuf* vga = VectorVgaDbuf::instance();
+    if (vga && vga->present()) {
+        static uint8_t idx[512 * 256];
+        vga->render512(idx);
+        uint32_t* dst = m_pixelData + (m_showBorder ? 626 * 16 + 57 : 0);
+        int stride = m_showBorder ? 626 : 512;
+        for (int y = 0; y < 256; y++, dst += stride)
+            for (int x = 0; x < 512; x++)
+                dst[x] = m_palette[idx[y * 512 + x]];
     }
 }
 
@@ -1809,4 +1830,438 @@ StereoSample VectorPcmSoundSource::getSample()
     m_sumL = m_sumR = 0;
     m_initClock = g_emulation->getCurClock();
     return res;
+}
+
+
+// ---- ComboLite rev5: двойной буфер VGA и блиттер (порт 3Fh), см. Vector.h ----
+#ifdef VECTOR_BLIT
+#include "combolite/blit_host.h"
+#define BH static_cast<BlitHost*>(m_blit)
+#endif
+
+VectorVgaDbuf* VectorVgaDbuf::s_inst = nullptr;
+
+void VectorVgaDbuf::setupBlit()
+{
+#ifdef VECTOR_BLIT
+    if (m_blit || !m_present)
+        return;
+    BlitHost* h = new BlitHost;
+    m_blit = h;
+    m_lsnap[0] = new uint8_t[256 * BLIT_ROW_BYTES]();
+    m_lsnap[1] = new uint8_t[256 * BLIT_ROW_BYTES]();
+    m_llive = new uint8_t[256 * BLIT_ROW_BYTES]();
+    h->cpu_hz = g_emulation->getFrequency();
+    AddressableDevice** kd = m_kd;
+    AddressableDevice* ram = m_ram;
+    h->kd_rd = [kd, ram](int p, uint16_t a) -> uint8_t {
+        if (p == BLIT_PAGE_VRAM)             // кольцо в зеркале: основное ОЗУ 8000h..FFFFh
+            return ram->readByte(a);
+        AddressableDevice* d = kd[(p >> 2) & 1];
+        return d ? d->readByte((p & 3) * 0x10000 + a) : 0xFF;
+    };
+    h->kd_wr = [kd](int p, uint16_t a, uint8_t v) {
+        if (p == BLIT_PAGE_VRAM)
+            return;
+        AddressableDevice* d = kd[(p >> 2) & 1];
+        if (d) d->writeByte((p & 3) * 0x10000 + a, v);
+    };
+    if (const char* e = getenv("EMU80_BLIT")) m_blitter = *e != '0';
+    if (const char* e = getenv("EMU80_BLIT_WAIT")) h->wait_esp = *e != '0';
+    if (const char* e = getenv("EMU80_BLIT_TAKE_US")) h->take_us = atoi(e);
+    h->esp_alive = m_blitter;
+    h->init();
+#else
+    m_blitter = false;
+#endif
+}
+
+
+// запись процессора в квазидиск (страница 0..7) или в видеоОЗУ (страница 8, BLIT_PAGE_VRAM): кэш картинок ESP и сторож
+// кольца (ред. 3.9: после OUT 3Fh,7 в кольцо и заголовок не писать, пока «кадр готов» не снят)
+void VectorVgaDbuf::kdWrite(int page, int addr, int pc)
+{
+#ifdef VECTOR_BLIT
+    if (!m_blit)
+        return;
+    if (page < 8)
+        BH->kd_write(page, (uint32_t)addr);
+    if (m_layerOn && busy())
+        BH->guard_write(page, (uint16_t)addr, pc, true, g_emulation->getCurClock());
+#else
+    (void)page; (void)addr; (void)pc;
+#endif
+}
+
+
+// следующий вызов operate(): проход снимка, переход показа, ESP (ящик, команды, опрос кольца)
+void VectorVgaDbuf::resched()
+{
+    uint64_t next = (uint64_t)-1;
+    if (m_phase == 1)
+        next = m_rowAt;
+    else if (m_phase == 2)
+        next = m_switchAt;
+#ifdef VECTOR_BLIT
+    if (m_blit && m_blitter) {
+        BlitHost* h = BH;
+        uint64_t now = g_emulation->getCurClock();
+        uint64_t b = (uint64_t)-1;
+        b = h->next_event();                 // такт платы с ящиком или шаг задачи ESP (раз в 2 мс)
+        if (b != (uint64_t)-1 && b <= now) b = now + 1;
+        if (b < next) next = b;
+    }
+#endif
+    m_curClock = next;
+}
+
+VectorVgaDbuf::VectorVgaDbuf()
+{
+    s_inst = this;
+    const char* e = getenv("EMU80_VGA_DBUF");
+    if (e && *e == '1')
+        m_present = true;
+    const char* x = getenv("EMU80_VGA_EXACT");
+    if (x && *x == '1')
+        m_exact = true;
+}
+
+
+VectorVgaDbuf::~VectorVgaDbuf()
+{
+    if (s_inst == this)
+        s_inst = nullptr;
+#ifdef VECTOR_BLIT
+    delete BH;
+#endif
+    delete[] m_lsnap[0];
+    delete[] m_lsnap[1];
+    delete[] m_llive;
+}
+
+
+bool VectorVgaDbuf::setProperty(const std::string& propertyName, const EmuValuesList& values)
+{
+    if (AddressableDevice::setProperty(propertyName, values))
+        return true;
+    if (propertyName == "ram") {
+        m_ram = static_cast<AddressableDevice*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "renderer") {
+        m_renderer = dynamic_cast<VectorRenderer*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "present") {
+        if (values[0].asString() == "yes" || values[0].asString() == "no") {
+            const char* e = getenv("EMU80_VGA_DBUF");
+            m_present = (e && *e) ? *e == '1' : values[0].asString() == "yes";
+            return true;
+        }
+    } else if (propertyName == "hz") {
+        m_hz = values[0].asInt();
+        return true;
+    } else if (propertyName == "exact") {      // yes -- картинка VGA по строкам, как у платы
+        m_exact = values[0].asString() == "yes";
+        return true;
+    } else if (propertyName == "kd" || propertyName == "kd2") {   // квазидиски для ESP: страницы 0..3 / 4..7
+        m_kd[propertyName == "kd2"] = static_cast<AddressableDevice*>(g_emulation->findObject(values[0].asString()));
+        return true;
+    } else if (propertyName == "blitter") {   // yes -- ESP с блиттером (разряд g), по умолчанию нет
+        m_blitter = values[0].asString() == "yes";
+        return true;
+    }
+    return false;
+}
+
+
+void VectorVgaDbuf::reset()
+{
+    m_mode = m_pendReady = false;            // сброс машины выключает режим
+    m_phase = 0;
+    m_busyFrom = 0;
+    m_snapFull[0] = m_snapFull[1] = true;
+    m_layerOn = false;
+    m_hscroll = 0;                           // сброс машины -- прокрутка 0
+#ifdef VECTOR_BLIT
+    if (m_blit) BH->reset_machine();
+#endif
+    resched();
+}
+
+
+// строка y снимка: из видеопамяти в половину m_q, если она грязная для этой половины
+bool VectorVgaDbuf::copyRow(int y)
+{
+    int r = (m_snapScroll[m_q] - y) & 0xFF;
+    bool dirty = m_snapFull[m_q];
+    for (int a = r; a < 0x8000 && !dirty; a += 256)
+        dirty = m_half[m_q][a] != m_ram->readByte(0x8000 + a);
+    if (dirty)
+        for (int a = r; a < 0x8000; a += 256)
+            m_half[m_q][a] = m_ram->readByte(0x8000 + a);
+    return dirty;
+}
+
+
+void VectorVgaDbuf::start(uint64_t t)
+{
+    if (!m_busyFrom)
+        m_busyFrom = t + 1;
+#ifdef VECTOR_BLIT
+    // «кадр готов для обоих слоёв»: снимок -- после того, как ESP выполнит кольцо
+    if (m_layerOn && m_blit && BH->wait_esp)
+        t = BH->drain(t);
+#endif
+    m_q = m_par ^ 1;
+    m_lsnapOn[m_q] = m_layerOn;
+    m_snapM512[m_q] = m_renderer && m_renderer->mode512();
+#ifdef VECTOR_BLIT
+    if (m_layerOn && m_blit)
+        BH->snapshot(m_lsnap[m_q]);
+#endif
+    m_snapScroll[m_q] = m_renderer ? m_renderer->lineOffset() : 0xFF;
+    m_snapHs[m_q] = (uint8_t)m_hscroll;
+    for (int i = 0; i < 0x8000; i++)
+        m_snap[m_q][i] = m_ram->readByte(0x8000 + i);
+    m_phase = 1;
+    m_row = 0;
+    m_rowAt = t;
+    m_curRows = 0;
+    if (!m_busyFrom)
+        m_busyFrom = t + 1;
+    ++m_ready;
+    resched();                               // operate() поведёт проход
+}
+
+
+// Как hdl/fb_snap.v: проход по строкам 0..255 (грязная -- 48 тактов 3 МГц, чистая -- 1), переход показа с начала
+// следующего кадра VGA, отложенный «кадр готов» (очередь глубиной один) -- сразу после перехода
+void VectorVgaDbuf::update()
+{
+    uint64_t f = g_emulation->getFrequency(), now = g_emulation->getCurClock();
+    for (;;) {
+        if (m_phase == 1) {
+            while (m_row < 256 && m_rowAt <= now) {
+                bool d = copyRow(m_row++);
+                if (d)
+                    ++m_curRows;
+                m_rowAt += f * (d ? 48 : 1) / 3000000;
+            }
+            if (m_row < 256)
+                return;
+            m_snapFull[m_q] = false;
+            m_lastRows = m_curRows;
+            uint64_t period = f / m_hz;
+            m_switchAt = (m_rowAt / period + 1) * period;
+            m_phase = 2;
+        }
+        if (m_phase == 2) {
+            if (now < m_switchAt)
+                return;
+            m_par = m_q;
+            ++m_shown;
+            m_phase = 0;
+            if (!m_exact) {
+                uint32_t d = 0;
+                for (int i = 0; i < 0x8000; i++)
+                    if (m_snap[m_par][i] != m_ram->readByte(0x8000 + i))
+                        ++d;
+                if (d) {
+                    m_violBytes += d;
+                    ++m_violFrames;
+                }
+            }
+            if (m_pendReady) {
+                m_pendReady = false;
+                start(m_switchAt);
+                continue;
+            }
+            if (m_busyFrom) {
+                m_busyClocks += m_switchAt - (m_busyFrom - 1);
+                m_busyFrom = 0;
+            }
+        }
+        return;
+    }
+}
+
+
+void VectorVgaDbuf::operate()
+{
+    update();
+#ifdef VECTOR_BLIT
+    if (m_blit) BH->advance(g_emulation->getCurClock());
+#endif
+    resched();
+}
+
+
+void VectorVgaDbuf::ready()
+{
+    if (busy()) {
+        ++m_readyBusy;                       // в очередь глубиной один (несколько сливаются) -- справка
+        m_pendReady = true;
+        return;
+    }
+    start(g_emulation->getCurClock());
+    update();
+}
+
+
+uint8_t VectorVgaDbuf::readByte(int)
+{
+    if (!m_present || !m_ram)
+        return 0xFF;
+    setupBlit();
+    update();
+    int mg = 0;
+#ifdef VECTOR_BLIT
+    if (m_blit) mg = BH->in_bits(g_emulation->getCurClock());
+#endif
+    resched();
+    return 0x50 | mg | (busy() ? 2 : 0) | (m_mode ? 1 : 0);
+}
+
+
+void VectorVgaDbuf::writeByte(int addr, uint8_t value)
+{
+    if (!m_present || !m_ram)
+        return;
+    setupBlit();
+    if (addr == 1) {                         // OUT 3Bh (writeRange ..., 1): горизонтальная прокрутка -- только rev5
+        ++m_out3b;
+        if (m_blitter && m_blit)
+            m_hscroll = value;
+        return;
+    }
+    update();
+    if (value & 0x80) {                      // почтовый ящик ESP
+#ifdef VECTOR_BLIT
+        if (m_blit) BH->mbox_write(g_emulation->getCurClock(), value);
+#endif
+        resched();
+        return;
+    }
+    m_layerOn = (value & 4) && m_blitter && m_blit;   // слой без живой ESP ПЛИС не включает
+    if (!(value & 1)) {
+        if (m_busyFrom) {
+            m_busyClocks += g_emulation->getCurClock() - (m_busyFrom - 1);
+            m_busyFrom = 0;
+        }
+        m_mode = m_pendReady = false;
+        m_phase = 0;
+        m_snapFull[0] = m_snapFull[1] = true;
+    } else if (!m_mode) {
+        m_mode = true;
+        m_snapFull[0] = m_snapFull[1] = true;
+        ready();
+    } else if (value & 2)
+        ready();
+    resched();
+}
+
+
+void VectorVgaDbuf::render(uint8_t* idx)
+{
+    renderAny(idx, false);
+}
+
+
+void VectorVgaDbuf::render512(uint8_t* idx)
+{
+    renderAny(idx, true);
+}
+
+
+bool VectorVgaDbuf::shownMode512()
+{
+    update();
+    return (m_mode && m_shown) ? m_snapM512[m_par] : (m_renderer && m_renderer->mode512());
+}
+
+
+void VectorVgaDbuf::renderAny(uint8_t* idx, bool w512)
+{
+    if (!m_ram) {
+        memset(idx, 0, w512 ? 512 * 256 : 256 * 256);
+        return;
+    }
+    update();
+    bool m512 = shownMode512();
+    bool snap = m_mode && m_shown;
+    uint8_t scroll = snap ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
+    int hs = snap ? m_snapHs[m_par] : m_hscroll;
+    // слой блиттера: в режиме буфера -- снятый с половиной, без режима -- показываемая страница сейчас
+    const uint8_t* lay = nullptr;
+#ifdef VECTOR_BLIT
+    if (snap) { if (m_lsnapOn[m_par]) lay = m_lsnap[m_par]; }
+    else if (m_layerOn && m_blit) { BH->advance(g_emulation->getCurClock()); BH->snapshot(m_llive); lay = m_llive; }
+#endif
+    for (int y = 0; y < 256; y++) {
+        uint8_t* row0 = idx;
+        int r = (scroll - y) & 0xFF;
+        const uint8_t* lr = lay ? lay + r * 192 : nullptr;
+        for (int c = 0; c < 32; c++) {
+            uint8_t p[4];
+            for (int k = 0; k < 4; k++) {
+                int a = k * 0x2000 + c * 256 + r;
+                p[k] = snap ? (m_exact ? m_half : m_snap)[m_par][a] : m_ram->readByte(0x8000 + a);
+                if (lr) {                        // свод по парам планов: (процессор & ~M01/M23) | P (кусок 48 байт)
+                    const uint8_t* q = lr + c * 6;
+                    static const int mo[4] = {0, 0, 3, 3}, po[4] = {1, 2, 4, 5};
+                    p[k] = (uint8_t)((p[k] & ~q[mo[k]]) | q[po[k]]);
+                }
+            }
+            for (int b = 7; b >= 0; b--) {
+                uint8_t i4 = ((p[0] >> b) & 1) << 3 | ((p[1] >> b) & 1) << 2 | ((p[2] >> b) & 1) << 1 | ((p[3] >> b) & 1);
+                if (!w512)
+                    *idx++ = i4;
+                else if (m512) {
+                    *idx++ = i4 & 3;
+                    *idx++ = i4 & 12;
+                } else {
+                    *idx++ = i4;
+                    *idx++ = i4;
+                }
+            }
+        }
+        if (hs) {                            // горизонтальная прокрутка: точка экрана x = точка памяти x + n по кругу
+            const int w = w512 ? 512 : 256, sh = (w512 ? 2 * hs : hs) % w;
+            uint8_t tmp[512];
+            for (int x = 0; x < w; x++)
+                tmp[x] = row0[(x + sh) % w];
+            memcpy(row0, tmp, w);
+        }
+    }
+}
+
+
+std::string VectorVgaDbuf::stat()
+{
+    update();
+    char b[500];
+    snprintf(b, sizeof b, "{\"present\":%d,\"mode\":%d,\"busy\":%d,\"ready\":%u,\"shown\":%u,\"readyBusy\":%u,\"violBytes\":%u,\"violFrames\":%u,\"lastRows\":%u,\"busyMs\":%.1f,\"hscroll\":%d,\"hscrollShown\":%d,\"out3b\":%u}",
+             m_present, m_mode, (int)busy(), m_ready, m_shown, m_readyBusy, m_violBytes, m_violFrames, m_lastRows,
+             m_busyClocks * 1000.0 / g_emulation->getFrequency(), m_hscroll,
+             (m_mode && m_shown) ? (int)m_snapHs[m_par] : m_hscroll, m_out3b);
+    return std::string(b) + blitStat();
+}
+
+
+// счётчики блиттера: дописываются к stat() как второй объект JSON
+std::string VectorVgaDbuf::blitStat()
+{
+#ifdef VECTOR_BLIT
+    if (!m_blit)
+        return "";
+    const blit_ctx& c = BH->ctx;
+    char b[600];
+    snprintf(b, sizeof b, "\n{\"blitter\":%d,\"layer\":%d,\"active\":%d,\"cmds\":%u,\"shows\":%u,\"errors\":%u,\"err\":%d,"
+             "\"cacheHit\":%u,\"cacheMiss\":%u,\"mem\":%u,\"frameUs\":%u,\"frameUsMax\":%u,\"waits\":%u,\"waitUsMax\":%llu}",
+             (int)m_blitter, (int)m_layerOn, (int)c.active, c.st.cmds, c.st.shows, c.st.errors, c.err, c.st.cache_hit,
+             c.st.cache_miss, c.mem_used, c.st.frame_ns_last / 1000, c.st.frame_ns_max / 1000, BH->n_wait,
+             (unsigned long long)(BH->wait_max * 1000000ull / BH->cpu_hz));
+    return std::string(b) + "\n" + BH->stat_json();   // модель времени ESP (ред. 3.8)
+#else
+    return "";
+#endif
 }

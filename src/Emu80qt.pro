@@ -320,6 +320,11 @@ HEADERS += \
         combolite/vendor/micromod/micromod.h \
         combolite/vendor/minimp3/minimp3.h
 
+# Блиттер платы ComboLite rev5 (VectorVgaDbuf): ядро ESP blit_core.c (то же, что в прошивке) и модель ESP blit_host.h
+DEFINES += VECTOR_BLIT
+SOURCES += combolite/blit_core.c
+HEADERS += combolite/blit_core.h combolite/blit_host.h
+
 BUILDDIR = build
 OBJECTS_DIR = $${BUILDDIR}/obj
 MOC_DIR = $${BUILDDIR}/moc
