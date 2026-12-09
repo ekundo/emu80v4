@@ -358,11 +358,14 @@ void VectorConfigWidget::loadConfig()
     m_defValues["CFG_TS"] = "OFF";
     m_defValues["CFG_MOUSE"] = "OFF";
     m_defValues["CFG_VGA"] = "OFF";
+    m_defValues["CFG_BLIT"] = "ON";
 
     optBegin();
     ui->tsCheckBox->setChecked(optLoad("CFG_TS").toString() == "ON");
     ui->mouseCheckBox->setChecked(optLoad("CFG_MOUSE").toString() == "ON");
     ui->vgaCheckBox->setChecked(optLoad("CFG_VGA").toString() == "ON");
+    QVariant blit = optLoad("CFG_BLIT");
+    ui->blitCheckBox->setChecked(blit.isNull() || blit.toString() != "OFF");     // по умолчанию вкл: у платы с VGA блиттер есть
     QString val = optLoad("CFG_EDD").toString();
     optEnd();
 
@@ -393,6 +396,7 @@ void VectorConfigWidget::saveConfig()
     optSave("CFG_TS", ui->tsCheckBox->isChecked() ? "ON" : "OFF");
     optSave("CFG_MOUSE", ui->mouseCheckBox->isChecked() ? "ON" : "OFF");
     optSave("CFG_VGA", ui->vgaCheckBox->isChecked() ? "ON" : "OFF");
+    optSave("CFG_BLIT", ui->blitCheckBox->isChecked() ? "ON" : "OFF");
     optEnd();
 }
 
@@ -403,6 +407,7 @@ void VectorConfigWidget::setDefaults()
     ui->tsCheckBox->setChecked(m_defValues["CFG_TS"] == "ON");
     ui->mouseCheckBox->setChecked(m_defValues["CFG_MOUSE"] == "ON");
     ui->vgaCheckBox->setChecked(m_defValues["CFG_VGA"] == "ON");
+    ui->blitCheckBox->setChecked(m_defValues["CFG_BLIT"] == "ON");
 }
 
 

@@ -88,6 +88,13 @@
     </widget>
    </item>
    <item>
+    <widget class="QCheckBox" name="blitCheckBox">
+     <property name="text">
+      <string notr="true">ComboLite blitter (ESP, port 3Fh bit g; needs VGA)</string>
+     </property>
+    </widget>
+   </item>
+   <item>
     <spacer name="verticalSpacer">
      <property name="orientation">
       <enum>Qt::Vertical</enum>
