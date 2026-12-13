@@ -19,6 +19,7 @@
 #ifndef VECTOR_H
 #define VECTOR_H
 
+#include <vector>
 #include "PlatformCore.h"
 #include "Ppi8255Circuit.h"
 #include "CrtRenderer.h"
@@ -70,6 +71,11 @@ class VectorRenderer : public CrtRenderer, public IActive
         bool mode512() {return m_mode512px;}     // режим 512 сейчас (для снимка VGA ComboLite)
         void setLineOffset(uint8_t lineOffset);
         void setPaletteColor(uint8_t color);
+        void setHScroll(uint8_t hs);             // порт 3Bh (ComboLite rev5): прокрутка VGA, снимается на строке 40 растра
+        int hscrollLatched() {return m_latchedHScroll;}
+        // кадр VGA 512x256 (индексы idx, как VectorVgaDbuf::render512) в цвета с палитрой по лучу: записи порта 0Ch
+        // за последний кадр растра проигрываются по строкам и точкам; raw (можно nullptr) -- байты BBGGGRRR точек
+        void colorizeVga(const uint8_t* idx, uint32_t* col, uint8_t* raw);
         void vidMemWriteNotify();
         bool frameToScreen(int fx, int fy, int& x512, int& row);   // точка кадра -> точка 0..511 и строка 0..255 сверху
 
@@ -137,6 +143,18 @@ class VectorRenderer : public CrtRenderer, public IActive
         int m_curFramePixel;
 
         uint8_t m_rawPalette[16] = {};  // байты, записанные в порт 0Ch (их спрашивает модем ComboLite)
+
+        // журнал записей палитры за кадр растра (для VGA ComboLite): момент -- число точек растра, показанных к записи
+        // (строка * 768 + точка), ячейка -- m_lastColor (в картинке заменяется индексом точки VGA pidx), байт порта 0Ch
+        struct PalEv {uint32_t t; uint32_t pidx; uint8_t cell, raw; bool pic;};
+        std::vector<PalEv> m_palEv, m_palEvDone;
+        uint8_t m_palStart[16] = {}, m_palStartDone[16] = {};
+        bool m_palDoneValid = false;
+        uint8_t m_hscrollLive = 0, m_latchedHScroll = 0;
+        bool m_hscrollLatched = false;
+        void palWrap();
+        static uint32_t colorOf(uint8_t color);
+        uint32_t bwOf(uint8_t color) {uint8_t bw = c_bwMap[color]; return (bw << 16) | (bw << 8) | bw;}
 
         void setColorMode(bool colorMode);
         void prepareFrame();

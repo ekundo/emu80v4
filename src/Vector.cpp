@@ -392,6 +392,8 @@ void VectorRenderer::operate()
     m_curFramePixel = 0;
     m_curClock += m_ticksPerPixel * 768 * 312;
     m_lineOffsetIsLatched = false;
+    m_hscrollLatched = false;
+    palWrap();
     renderFrame();
     m_platform->getCore()->vrtc(true);
     m_mode512pxLatched = m_mode512px;
@@ -420,6 +422,10 @@ void VectorRenderer::advanceTo(uint64_t clock)
     if (!m_lineOffsetIsLatched && toPixel > 768 * 40 + 180) {
         m_lineOffsetIsLatched = true;
         m_latchedLineOffset = m_lineOffset;
+    }
+    if (!m_hscrollLatched && toPixel > 768 * 40) {   // прокрутка 3Bh VGA: значение на строке 40
+        m_hscrollLatched = true;
+        m_latchedHScroll = m_hscrollLive;
     }
 
     int firstLine = m_curFramePixel / 768;
@@ -456,16 +462,79 @@ void VectorRenderer::setLineOffset(uint8_t lineOffset)
 }
 
 
+uint32_t VectorRenderer::colorOf(uint8_t color)
+{
+    return ((color & 0x7) << 21) | ((color & 0x7) << 18) | ((color & 0x6) << 15) |
+           ((color & 0x38) << 10) | ((color & 0x38) << 7) | ((color & 0x30) << 4) |
+           (color & 0xC0) | ((color & 0xC0) >> 2) | ((color & 0xC0) >> 4) | ((color & 0xC0) >> 6);
+}
+
+
 void VectorRenderer::setPaletteColor(uint8_t color)
 {
     advanceTo(m_platform->getCpuClock() - m_ticksPerPixel * 5);
 
     m_rawPalette[m_lastColor & 15] = color;
-    m_colorPalette[m_lastColor] = ((color & 0x7) << 21) | ((color & 0x7) << 18) | ((color & 0x6) << 15) |
-                                  ((color & 0x38) << 10) | ((color & 0x38) << 7) | ((color & 0x30) << 4) |
-                                  (color & 0xC0) | ((color & 0xC0) >> 2) | ((color & 0xC0) >> 4) | ((color & 0xC0) >> 6);
-    uint8_t bw = c_bwMap[color];
-    m_bwPalette[m_lastColor] = (bw << 16) | (bw << 8) | bw;
+    m_colorPalette[m_lastColor] = colorOf(color);
+    m_bwPalette[m_lastColor] = bwOf(color);
+
+    // журнал для VGA: запись действует с точки m_curFramePixel, ячейка -- цвет последней показанной точки (m_lastColor)
+    if (m_palEv.size() < 32768 && m_curFramePixel > 0) {
+        int q = m_curFramePixel - 1, ql = q / 768, qx = q % 768 - 181;
+        bool pic = ql >= 40 && ql < 296 && qx >= 0 && qx < 512;
+        m_palEv.push_back({(uint32_t)m_curFramePixel, pic ? (uint32_t)((ql - 40) * 512 + qx) : 0u,
+                           (uint8_t)(m_lastColor & 15), color, pic});
+    }
+}
+
+
+// конец кадра растра: записи кадра и палитра в его начале уходят в «готовый» кадр, который покажет VGA; новый кадр
+// начинается с палитры, что стоит сейчас
+void VectorRenderer::palWrap()
+{
+    m_palEvDone.swap(m_palEv);
+    m_palEv.clear();
+    memcpy(m_palStartDone, m_palStart, 16);
+    memcpy(m_palStart, m_rawPalette, 16);
+    m_palDoneValid = true;
+}
+
+
+void VectorRenderer::setHScroll(uint8_t hs)
+{
+    advanceTo(m_platform->getCpuClock() + m_ticksPerPixel * 16);
+    m_hscrollLive = hs;
+}
+
+
+void VectorRenderer::colorizeVga(const uint8_t* idx, uint32_t* col, uint8_t* raw)
+{
+    uint8_t pr[16];
+    uint32_t pc[16];
+    if (m_palDoneValid)
+        memcpy(pr, m_palStartDone, 16);
+    else
+        memcpy(pr, m_rawPalette, 16);
+    auto paint = [&](int i) {pc[i] = m_colorMode ? colorOf(pr[i]) : bwOf(pr[i]);};
+    for (int i = 0; i < 16; i++)
+        paint(i);
+    const std::vector<PalEv>& ev = m_palEvDone;
+    size_t k = 0, n = m_palDoneValid ? ev.size() : 0;
+    for (int y = 0; y < 256; y++) {
+        uint32_t lt = (uint32_t)((40 + y) * 768 + 181);
+        for (int x = 0; x < 512; x++) {
+            while (k < n && ev[k].t <= lt + x) {
+                int cell = (ev[k].pic ? idx[ev[k].pidx] : ev[k].cell) & 15;
+                pr[cell] = ev[k].raw;
+                paint(cell);
+                k++;
+            }
+            int i = idx[y * 512 + x] & 15;
+            col[y * 512 + x] = pc[i];
+            if (raw)
+                raw[y * 512 + x] = pr[i];
+        }
+    }
 }
 
 
@@ -572,12 +641,13 @@ void VectorRenderer::renderFrame()
     VectorVgaDbuf* vga = VectorVgaDbuf::instance();
     if (vga && vga->present()) {
         static uint8_t idx[512 * 256];
+        static uint32_t col[512 * 256];
         vga->render512(idx);
+        colorizeVga(idx, col, nullptr);          // палитра по лучу: мультиколор виден и на VGA
         uint32_t* dst = m_pixelData + (m_showBorder ? 626 * 16 + 57 : 0);
         int stride = m_showBorder ? 626 : 512;
         for (int y = 0; y < 256; y++, dst += stride)
-            for (int x = 0; x < 512; x++)
-                dst[x] = m_palette[idx[y * 512 + x]];
+            memcpy(dst, col + y * 512, 512 * sizeof(uint32_t));
     }
 }
 
@@ -1981,6 +2051,8 @@ void VectorVgaDbuf::reset()
     m_snapFull[0] = m_snapFull[1] = true;
     m_layerOn = false;
     m_hscroll = 0;                           // сброс машины -- прокрутка 0
+    if (m_renderer)
+        m_renderer->setHScroll(0);
 #ifdef VECTOR_BLIT
     if (m_blit) BH->reset_machine();
 #endif
@@ -2129,8 +2201,9 @@ void VectorVgaDbuf::writeByte(int addr, uint8_t value)
     setupBlit();
     if (addr == 1) {                         // OUT 3Bh (writeRange ..., 1): горизонтальная прокрутка -- только rev5
         ++m_out3b;
-        if (m_blitter && m_blit)
-            m_hscroll = value;
+        m_hscroll = value;
+        if (m_renderer)
+            m_renderer->setHScroll(value);
         return;
     }
     update();
@@ -2189,7 +2262,8 @@ void VectorVgaDbuf::renderAny(uint8_t* idx, bool w512)
     bool m512 = shownMode512();
     bool snap = m_mode && m_shown;
     uint8_t scroll = snap ? m_snapScroll[m_par] : (m_renderer ? m_renderer->lineOffset() : 0xFF);
-    int hs = snap ? m_snapHs[m_par] : m_hscroll;
+    // без режима буфера сдвиг берётся на строке 40 растра (как плата: снимок на строке), не на момент показа
+    int hs = snap ? m_snapHs[m_par] : (m_renderer ? m_renderer->hscrollLatched() : m_hscroll);
     // слой блиттера: в режиме буфера -- снятый с половиной, без режима -- показываемая страница сейчас
     const uint8_t* lay = nullptr;
 #ifdef VECTOR_BLIT

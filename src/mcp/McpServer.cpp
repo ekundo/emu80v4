@@ -803,9 +803,13 @@ namespace
             if (w512) v->render512(idx); else v->render(idx);
             if (wantRaw) raw = Base64(idx, (size_t)W * 256);
             const uint8_t* pal = v->renderer() ? v->renderer()->rawPalette() : nullptr;
+            static uint32_t colTmp[512 * 256];
+            static uint8_t rawBeam[512 * 256];
+            const bool beam = w512 && v->renderer();   // кадр 512: палитра по лучу (мультиколор), байты по точкам
+            if (beam) v->renderer()->colorizeVga(idx, colTmp, rawBeam);
             std::vector<uint32_t> rgba((size_t)W * 256);
             for (int i = 0; i < W * 256; ++i) {
-                uint8_t w = pal ? pal[idx[i]] : (uint8_t)(idx[i] * 17);
+                uint8_t w = beam ? rawBeam[i] : pal ? pal[idx[i]] : (uint8_t)(idx[i] * 17);
                 uint8_t r = (w & 7) * 255 / 7, g = ((w >> 3) & 7) * 255 / 7, b = (w >> 6) * 255 / 3;
                 rgba[i] = r | (g << 8) | (b << 16) | (0xFFu << 24);
             }
