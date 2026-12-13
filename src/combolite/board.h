@@ -46,7 +46,7 @@ typedef struct {
     uint8_t dev_off;    /* DEV_*: 1 — устройство не отвечает на шине */
     uint8_t fdc_rdy;    /* готовность ВГ93: 0 контакт 34, 1 по индексу, 2 всегда */
     uint8_t fdc_pc;     /* предкомпенсация: 3..0 шаги по 62,5 нс, 4 — с 44-й дорожки */
-    uint8_t vga60;      /* 1 — VGA 60 Гц 720x900 (по умолчанию), 2 — 60 Гц 640x1024 (5:4,
+    uint8_t vga60;      /* 1 — VGA 60 Гц 720x900, 2 — 60 Гц 640x1024 (по умолчанию, 5:4,
                            rev5), 0 — 50 Гц с привязкой к машине (rev5 — 5:4 для
                            перешитых мониторов, rev4 — 576p) */
     uint8_t vi53_off;   /* 1 — эмуляция ВИ53 выключена, звук даёт сама машина */
@@ -89,6 +89,12 @@ typedef struct {
 #define BD_KVAZ2    6       /* квазидиск 11h: плата меняет квазидиски местами на время загрузки,
                                загрузчик получает BD_KVAZ (vchan.c, BOOTQ; hdl/top.v, dev_off[7]) */
 #define BD_COUNT    7
+#define BD_FILE     0x80    /* только в keymap: BD_FILE + слот — файл из /sd/rom вместо устройства. Имя слота
+                               (ячейки kfile в hdd_esp.c, STRGET/STRSET 13..17) .com или .rom (двоичный образ с 0100h); плата ставит его в
+                               квазидиск, как образ настройки по АР2, и загрузчик запускает его как OS.COM */
+#define BD_FILES    5       /* слотов файлов (по числу клавиш F1..F5; SETUP.COM держит имена в таких же ячейках: память под 8000h кончается) */
+#define BD_IS_FILE(v) ((v) >= BD_FILE && (v) < BD_FILE + BD_FILES)
+#define BD_KEY_OK(v)  ((v) < BD_COUNT || (v) == BD_NONE || BD_IS_FILE(v))
 #define DEV_SWAPKD  0x80    /* dev_off: подмена квазидисков, пока открыто окно загрузчика (не настройка) */
 #define BD_NONE     0xFF
 
@@ -99,20 +105,20 @@ typedef struct {
 #define BOOT_POWER  1       /* при включении — подставной загрузчик */
 #define BOOT_VVOD   2       /* и после каждого ВВОД с клавиатуры тоже */
 
-/* Как в ПЛИС по сбросу. Тогда плата без сохранённых настроек ведёт себя ровно
- * так же, как до этой прошивки. VGA по умолчанию — 60 Гц (23.10.2026):
+/* Порядок загрузки по умолчанию — как у BOOT26 ImproverX (КД 10h, КД 11h, винт, дисковод, ППЗУ, сеть, магнитофон), но сеть
+ * стоит перед ППЗУ, как у boots v3.0 TimSoft: проверка ППЗУ (00FEh) переводит ПУ в режим 82h, и проверка сети (00D0h) после неё
+ * читает защёлку вместо входа (hdl/vendor/boots3/README.md). Остальное — как в ПЛИС по сбросу. VGA по умолчанию — 60 Гц (23.10.2026):
  * 800x600@50 не стандарт, мониторы его не берут (HP L1908w на первой rev4 —
  * «Out of Range»). Сохранённая запись любой версии несёт vga60 сама, выбор
  * хозяина при обновлении не трогается. */
-#define BOARD_SETTINGS_DEFAULT { 0, 1, 0, 1, 0, BOOT_ROM, 0, 1, { 15, 15, 15, 15, 15, 15, 15, 15 }, 0, 0, \
-      { BD_KVAZ, BD_HDD, BD_FDD, BD_NET, BD_ROMMOD, BD_TAPE, BD_NONE }, BOARD_KEYMAP_DEFAULT }
+#define BOARD_SETTINGS_DEFAULT { 0, 1, 0, 2, 0, BOOT_VVOD, 0, 1, { 15, 15, 15, 15, 15, 15, 15, 15 }, 0, 0, \
+      { BD_KVAZ, BD_KVAZ2, BD_HDD, BD_FDD, BD_NET, BD_ROMMOD, BD_TAPE }, BOARD_KEYMAP_DEFAULT }
 
-/* Как у загрузчика ImproverX и нашего boots: F1 магнитофон, F2 винт, F1+F2 дисковод,
- * F1+F3 сеть, F5 МППЗУ; остальные сочетания ничего не меняют. */
+/* Заводские: F1 магнитофон, F2 винт, F3 дисковод, F5 файл слота 0 (TEST.COM); остальные сочетания ничего не меняют. */
 #define BOARD_KEYMAP_DEFAULT { \
-    BD_TAPE, BD_HDD, BD_FDD, BD_NONE, BD_NET, \
+    BD_TAPE, BD_HDD, BD_NONE, BD_FDD, BD_NONE, \
     BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, \
-    BD_ROMMOD, \
+    BD_FILE, \
     BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE, \
     BD_NONE, BD_NONE, BD_NONE, BD_NONE, BD_NONE }
 

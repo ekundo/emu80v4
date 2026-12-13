@@ -18,19 +18,25 @@ done
 # vchan_sim.c считает вызовы setup_enter/setup_leave; здесь их настоящие версии (setuphost.c),
 # поэтому счётчики делаем слабыми символами. music.c в vchan_sim.c включён, а не собирается отдельно.
 sed -i.bak -e 's/^void setup_enter(void) {/__attribute__((weak)) void setup_enter(void) {/' \
+           -e 's/^int  setup_enter_file(int slot) {/__attribute__((weak)) int  setup_enter_file(int slot) {/' \
            -e 's/^void setup_leave(void) {/__attribute__((weak)) void setup_leave(void) {/' "$HERE/vchan_sim.c"
 rm -f "$HERE/vchan_sim.c.bak"
-# SETUP.COM и подставной загрузчик BOOTSq.bin -- массивами в setup_blobs.c (setuphost.c)
+# SETUP.COM, TEST.COM и подставной загрузчик BOOTSq.bin -- массивами в setup_blobs.c (setuphost.c)
 ROOT=$(dirname "$FW")
-if [ -f "$ROOT/sw/SETUP.COM" ] && [ -f "$ROOT/hdl/vendor/boots3/BOOTSq.bin" ]; then
+if [ -f "$ROOT/sw/SETUP.COM" ] && [ -f "$ROOT/sw/TEST.COM" ] && [ -f "$ROOT/hdl/vendor/boots3/BOOTSq.bin" ]; then
     T=$(mktemp -d)
     cp "$ROOT/sw/SETUP.COM" "$T/bh_setup_com"
+    cp "$ROOT/sw/TEST.COM" "$T/bh_test_com"
     cp "$ROOT/hdl/vendor/boots3/BOOTSq.bin" "$T/bh_bootsq"
-    { echo "/* Сгенерировано sync.sh из sw/SETUP.COM и hdl/vendor/boots3/BOOTSq.bin платы. */"
-      (cd "$T" && xxd -i bh_setup_com && xxd -i bh_bootsq) | sed -e 's/^unsigned char/const unsigned char/' -e 's/^unsigned int/const unsigned int/'
+    { echo "/* Сгенерировано sync.sh из sw/SETUP.COM, sw/TEST.COM и hdl/vendor/boots3/BOOTSq.bin платы. */"
+      (cd "$T" && xxd -i bh_setup_com && xxd -i bh_bootsq && xxd -i bh_test_com) | sed -e 's/^unsigned char/const unsigned char/' -e 's/^unsigned int/const unsigned int/'
     } > "$HERE/setup_blobs.c"
     rm -rf "$T"
 fi
+# ядро блиттера (blit_host.h -- свой у эмулятора, не копируется)
+for f in blit_core.c blit_core.h blit_font.h; do
+    cp "$FW/vendor/blit2/$f" "$HERE/$f"
+done
 git -C "$FW" log -1 --format='%H' > "$HERE/FW_VERSION" 2>/dev/null || true
 # проигрыватель PCM (VectorPcm) -- есть только в fw rev5 и новее; иначе остаётся прежний.
 # pcm_host.c и pcm_host.h -- не отсюда: это модель ПЛИС и задачи ESP, свои у эмулятора

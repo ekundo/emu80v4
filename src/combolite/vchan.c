@@ -66,11 +66,17 @@ __attribute__((weak)) int rev5_file_count(int kind) { (void)kind; return -1; }
 __attribute__((weak)) void board_kd_swap(int on) { (void)on; }
 __attribute__((weak)) void rev5_file_rescan(int kind) { (void)kind; }
 __attribute__((weak)) int rev5_wifi_apply(void) { return -1; }
+__attribute__((weak)) int rev5_dav_apply(void) { return -1; }
+__attribute__((weak)) int rev5_key_apply(void) { return -1; }
+__attribute__((weak)) int rev5_pcm_tone(int right) { (void)right; return -1; }
 __attribute__((weak)) int rev5_file_name(int kind, int i, char *out, int max)
 { (void)kind; (void)i; (void)out; (void)max; return -1; }
 /* Вход в настройку платы по АР2 (hdd_esp.c): сохранить квазидиск и поставить в него
  * образ настройки. Слабая заглушка: без hdd_esp.c ничего не делает. */
 __attribute__((weak)) void setup_enter(void) {}
+/* Файл из /sd/rom для клавиши (слот BD_FILE + n в keymap, по умолчанию F5 — TEST.COM): та же подмена квазидиска.
+ * 0 — образ стоит, -1 — нет карты, файла или он не годится: загрузчику отвечают следующим устройством. */
+__attribute__((weak)) int setup_enter_file(int slot) { (void)slot; return -1; }
 /* Выход из настройки (запрос SETUPX): вернуть квазидиск и перезагрузить машину. */
 __attribute__((weak)) void setup_leave(void) {}
 /* Машина грузится без АР2 (BOOTQ, k = 0), а образ настройки еще в квазидиске —
@@ -92,7 +98,7 @@ static void fields(const board_settings_t *s, uint8_t f[VF_COUNT])
     f[VF_CPY_OFF]   = s->cpy_off;
     f[VF_MOUSE_LEFT] = s->mouse_left;
     for (i = 0; i < 8; i++) f[VF_VOL0 + i] = s->vol[i];
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < 7; i++) {
         int v = rev5_num_get(i);
         f[VF_KD_VVOD + i] = (uint8_t)(v < 0 ? 0 : v);
     }
@@ -109,7 +115,7 @@ static int rev5_num_ok(int field, int v)
 static const char *const fnames[VF_COUNT] = {
     "DEV_OFF", "FDC_RDY", "FDC_PC", "VGA60", "VI53_OFF", "BOOT", "FDD_CABLE", "AUTOSTART",
     "CPY_OFF", "MOUSE_LEFT", "VOL0", "VOL1", "VOL2", "VOL3", "VOL4", "VOL5", "VOL6", "VOL7",
-    "KD_VVOD", "KD_SAVE", "VFD_LETTER", "DAV_ON", "MOUSE_OFF", "LANG"
+    "KD_VVOD", "KD_SAVE", "VFD_LETTER", "DAV_ON", "MOUSE_OFF", "LANG", "PCM_OFF"
 };
 
 static void set_field(board_settings_t *s, int id, uint8_t v)
@@ -376,12 +382,16 @@ static int boot_query(uint8_t keys, uint8_t k, int short_q)
     board_settings_t s;
     int r, setup = 0;
 
-    if (k == 0) {
-        if (!(keys & 0x04)) { setup_enter(); setup = 1; }
-        else                   setup_abort();
-    }
     board_get(&s);
     r = board_boot_dev(&s, keys, k);
+    if (k == 0) {
+        if (!(keys & 0x04))     { setup_enter(); setup = 1; }
+        else if (BD_IS_FILE(r)) {
+            if (setup_enter_file(r - BD_FILE) == 0) { setup = 1; r = BD_KVAZ; }   /* файл лежит в квазидиске */
+            else { setup_abort(); r = board_boot_dev(&s, keys, 1); }              /* нет файла: дальше по порядку */
+        }
+        else                    setup_abort();
+    }
     board_kd_swap(r == BD_KVAZ2);                   /* второй квазидиск: плата меняет их местами */
     if (r == BD_KVAZ2) r = BD_KVAZ;
     if (short_q) {
@@ -449,7 +459,7 @@ static void handle(void)
         int cnt, n;
 
         if (!rev5_present()) { reply(VS_OP, 0, 0); return; }
-        if (len != 2 || data[0] > 2) { reply(VS_LEN, 0, 0); return; }
+        if (len != 2 || data[0] > 3) { reply(VS_LEN, 0, 0); return; }
         if (data[0] == 2 && data[1] == 0) rev5_file_rescan(2);     /* сети: обзор эфира — раз за список */
         cnt = rev5_file_count(data[0]);
         r[0] = (uint8_t)(cnt > 255 ? 255 : cnt);
@@ -471,6 +481,17 @@ static void handle(void)
         if (!rev5_present()) { reply(VS_OP, 0, 0); return; }
         if (len) { reply(VS_LEN, 0, 0); return; }
         reply(rev5_wifi_apply() == 0 ? VS_OK : VS_VALUE, 0, 0);
+        return;
+    case VOP_DAV:
+    case VOP_KEY:
+        if (!rev5_present()) { reply(VS_OP, 0, 0); return; }
+        if (len) { reply(VS_LEN, 0, 0); return; }
+        reply((op == VOP_DAV ? rev5_dav_apply() : rev5_key_apply()) == 0 ? VS_OK : VS_VALUE, 0, 0);
+        return;
+    case VOP_TONE:
+        if (!rev5_present()) { reply(VS_OP, 0, 0); return; }
+        if (len != 1 || data[0] > 1) { reply(VS_LEN, 0, 0); return; }
+        reply(rev5_pcm_tone(data[0]) == 0 ? VS_OK : VS_VALUE, 0, 0);
         return;
     case VOP_SETUPX:
         if (len) { reply(VS_LEN, 0, 0); return; }
